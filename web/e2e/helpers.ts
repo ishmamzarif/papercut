@@ -9,9 +9,15 @@ export const test = base.extend<{ watch: void }>({
   watch: [async ({ page, context }, use) => {
     const wrong: string[] = []
     page.on('pageerror', (e) => wrong.push(`error: ${e.message}`))
-    // pdf.js logs this when a document is closed while its pages are still being listed; nothing is lost.
-    const harmless = /^Unable to get page \d+ to initialize viewer Error: Transport destroyed/
-    page.on('console', (m) => { if (m.type() === 'error' && !harmless.test(m.text())) wrong.push(`console: ${m.text()}`) })
+    // pdf.js logs these when a document is closed while it is still fetching a page; nothing is lost.
+    // The last one is only excused after a fetch that was cut off that way.
+    const cutOff = /^Unable to get page (\d+ to initialize viewer|for page view) Error: Transport destroyed/
+    let closed = false
+    page.on('console', (m) => {
+      if (m.type() !== 'error') return
+      if (cutOff.test(m.text())) closed = true
+      else if (!(closed && m.text() === 'renderView: Error: pdfPage is not loaded')) wrong.push(`console: ${m.text()}`)
+    })
     context.on('request', (r) => { if (!/^(http:\/\/127\.0\.0\.1:4174\/|blob:|data:)/.test(r.url())) wrong.push(`outside request: ${r.url()}`) })
     await use()
     expect(wrong).toEqual([])
