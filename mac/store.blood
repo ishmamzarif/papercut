@@ -1,0 +1,94 @@
+/// The library on disk, in `~/Library/Application Support/Papercut`:
+/// `library.json`, `settings.json`, `files/HASH.pdf` and `notes/HASH.json`.
+/// Notes files are the same format the browser version exports.
+namespace papercut_mac
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PAPERCUT_HOME") is .Some(dir) { return dir }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+    "$home/Library/Application Support/Papercut"
+}
+
+pub fn file_path(dir: str, id: str) -> str { "$dir/files/$id.pdf" }
+pub fn notes_path(dir: str, id: str) -> str { "$dir/notes/$id.json" }
+
+pub fn make_dirs(dir: str) -> bool needs { std.sys.Fs } {
+    for part in ["files", "notes", "work"] { std.sys.Fs.make_dir_all("$dir/$part") catch { _ => return false } }
+    true
+}
+
+/// Writes beside the target first, so a crash or a full disk never leaves half a file.
+pub fn write_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let part = "$path.part"
+    std.sys.Fs.write(part, bytes) catch { _ => { let _ = try std.sys.Fs.remove(part); return false } }
+    std.sys.Fs.rename(part, path) catch { _ => { let _ = try std.sys.Fs.remove(part); return false } }
+    true
+}
+
+pub fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } { write_file(path, std.bytes.of_str(text)) }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+@derive(std.Json)
+priv struct Library {
+    version: u64 = 1
+    entries: Vec<Entry> = []
+}
+
+/// Reads what was saved. A list that cannot be read is set aside, never overwritten.
+pub fn load(mut s: State, dir: str) needs { std.sys.Fs } {
+    if !make_dirs(dir) { s.notice = "Papercut cannot write to $dir, so nothing will be kept after you quit." }
+    let path = "$dir/library.json"
+    if exists(path) {
+        match read_library(path) {
+            .Some(all) => s.entries = move all
+            .None => {
+                std.sys.Fs.rename(path, "$path.damaged") catch { _ => {} }
+                s.notice = "The library list could not be read. It was kept as library.json.damaged, and your files are still in the library folder."
+            }
+        }
+    }
+    let raw = std.sys.Fs.read("$dir/settings.json") catch { _ => return }
+    s.settings = std.json.decode_bytes<Settings>(raw.view_of()) catch { _ => return }
+    s.settings.note_depth = std.num.clamp(s.settings.note_depth, 1, 10)
+}
+
+priv fn read_library(path: str) -> Option<Vec<Entry>> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { _ => return .None }
+    let lib = std.json.decode_bytes<Library>(raw.view_of()) catch { _ => return .None }
+    .Some(lib.entries.clone())
+}
+
+pub fn save_library(mut s: State, dir: str) needs { std.sys.Fs } {
+    s.entries.sort_by { a, b => std.text.cmp(b.opened, a.opened) }
+    if write_text("$dir/library.json", std.json.encode(Library { entries: s.entries.clone() })) { s.unsaved = false } else { s.notice = "The library could not be saved. Is the disk full?" }
+}
+
+pub fn read_notes(dir: str, id: str) -> Option<papercut.NoteFile> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(notes_path(dir, id)) catch { _ => return .None }
+    let file = papercut.NoteFile.parse(raw.view_of()) catch { _ => return .None }
+    .Some(move file)
+}
+
+/// A name that is safe on every system: no paths, control characters or reserved marks.
+pub fn clean_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let code: u32 = c
+        if code < 32 || code >= 127 && code < 160 || code == 0x200E || code == 0x200F || code >= 0x202A && code <= 0x202E || code >= 0x2066 && code <= 0x2069 { continue }
+        if out.is_empty() && (code == '.' || code == ' ' || code == '-') { continue }
+        if code == '/' || code == '\\' || code == ':' || code == '*' || code == '?' || code == '"' || code == '<' || code == '>' || code == '|' { out.push("-") } else { std.text.push_char(mut out, c) }
+    }
+    let done = out.trim()
+    if done.is_empty() { "document" } else { done }
+}
+
+pub fn stem_of(name: str) -> str {
+    let clean = clean_name(name)
+    if clean.lower().ends_with(".pdf") && clean.len() > 4 { clean[0..clean.len() - 4].clone() } else { clean }
+}
+
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}

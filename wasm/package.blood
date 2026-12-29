@@ -1,0 +1,9 @@
+/// The WebAssembly face of `papercut`: exports only, no logic of its own.
+Package {
+    name: "papercut_wasm"
+    src: "."
+    entry: "papercut_wasm.root"
+    caps: []
+    deps: [Dep { name: "papercut", caps: [] }]
+    ffi: Ffi { symbols: ["pc_*"] }
+}

@@ -1,0 +1,339 @@
+/// Everything the interface shows, and what can happen to it. Nothing here touches the machine:
+/// work that needs files, PDFKit or the engine is put on `State.todo` for the main loop.
+namespace papercut_mac
+
+pub const APP_NAME: str = "Papercut"
+
+@derive(Copy, Eq)
+pub enum Route { Home, Drive, Library, Annotations, Compress, Merge, Extract, Settings, Reader }
+
+@derive(Copy, Eq)
+pub enum Tool { Select, Highlight, Underline, Strikeout, Comment, Pin, Text, Ink, Rectangle, Ellipse, Arrow }
+
+/// The kind a tool leaves behind, as notes files name it.
+pub fn Tool.kind(t: Tool) -> str {
+    match t {
+        .Select => "", .Highlight => "highlight", .Underline => "underline", .Strikeout => "strikeout",
+        .Comment => "comment", .Pin => "note", .Text => "text", .Ink => "ink", .Rectangle => "rectangle",
+        .Ellipse => "ellipse", .Arrow => "arrow",
+    }
+}
+
+pub fn Tool.marks_text(t: Tool) -> bool { t == .Highlight || t == .Underline || t == .Strikeout || t == .Comment }
+
+pub fn kind_label(kind: str) -> str {
+    match kind {
+        "highlight" => "Highlight", "underline" => "Underline", "strikeout" => "Strikethrough", "comment" => "Comment",
+        "note" => "Sticky note", "ink" => "Drawing", "rectangle" => "Rectangle", "ellipse" => "Circle",
+        "arrow" => "Arrow", "text" => "Text box", _ => "Reply",
+    }
+}
+
+pub const COLORS: [(str, str); 6] = [
+    ("Yellow", "#ffd400"), ("Green", "#6fcf5f"), ("Blue", "#5aa9f0"), ("Pink", "#f27fb2"), ("Orange", "#f59b3a"), ("Red", "#e5342b"),
+]
+
+/// A document in the library. `opened` sorts as text because it is ISO 8601 in UTC.
+@derive(std.Json)
+pub struct Entry {
+    pub id: str
+    pub name: str
+    /// `original`, `processed`, `annotated` or `extracted`.
+    pub kind: str = "original"
+    pub size: u64 = 0
+    pub pages: u64 = 0
+    pub added: str = ""
+    pub opened: str = ""
+    /// Where reading stopped, from 0.
+    pub page: u64 = 0
+    pub notes: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Settings {
+    /// `dark`, `light` or `system`.
+    pub theme: str = "dark"
+    pub note_depth: u64 = 4
+    pub author: str = ""
+    pub dim_pages: bool = false
+    pub highlight_color: str = "#ffd400"
+}
+
+pub struct Change {
+    pub before: Option<papercut.Note>
+    pub after: Option<papercut.Note>
+}
+
+/// One line of the notes panel.
+@derive(Copy)
+pub struct NoteRow {
+    pub at: u64
+    pub depth: u64
+    pub replies: u64
+}
+
+pub struct Selection {
+    pub page: u64
+    /// Left, bottom, right, top of each line, in PDF space.
+    pub lines: Vec<Vec<f64>>
+    pub text: str
+}
+
+pub struct Hit {
+    pub page: u64
+    pub lines: Vec<Vec<f64>>
+}
+
+pub struct Bookmark {
+    pub depth: u64
+    pub page: Option<u64>
+    pub title: str
+}
+
+@derive(Copy, Eq)
+pub enum Drag {
+    None,
+    /// Marking text from a point in PDF space.
+    Text { page: u64, x: f64, y: f64, moved: bool },
+    Draw { page: u64 },
+    Move { page: u64, x: f64, y: f64, moved: bool },
+    /// The strip beside the pages that shows how far in the reader is.
+    Slide,
+}
+
+@derive(Copy)
+pub struct Offset { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+@derive(Copy, Eq)
+pub enum Side { None, Pages, Contents }
+
+/// The open document.
+pub struct Reader {
+    pub id: str = ""
+    pub name: str = ""
+    pub handle: u64 = 0
+    pub locked: bool = false
+    pub wrong_password: bool = false
+    pub password: str = ""
+    pub boxes: Vec<PageBox> = []
+    pub list: ui.VList
+    /// Points on screen for a point on the page.
+    pub zoom: f64 = 1.0
+    /// 0 free, 1 fits the width, 2 fits the whole page.
+    pub fit: u64 = 1
+    /// One page at a time instead of a running strip.
+    pub single: bool = false
+    /// Room for pages, in points.
+    pub tall: f32 = 700.0
+    /// How far past the end of a single page scrolling has pushed.
+    pub push: f64 = 0.0
+    pub pan: f64 = 0.0
+    pub page: u64 = 0
+    pub page_text: str = "1"
+    pub notes: Vec<papercut.Note> = []
+    pub notes_ok: bool = true
+    /// Goes up when notes on a page change, so its picture is drawn again.
+    pub revs: Vec<u64> = []
+    pub rows: Vec<NoteRow> = []
+    pub shown_notes: u64 = 200
+    pub closed: Vec<str> = []
+    pub chosen: str = ""
+    pub past: Vec<Vec<Change>> = []
+    pub future: Vec<Vec<Change>> = []
+    pub burst: str = ""
+    pub only_kind: str = ""
+    pub only_color: str = ""
+    pub only_text: str = ""
+    pub filtering: bool = false
+    pub tool: Tool = .Select
+    pub color: str = "#ffd400"
+    pub width: f64 = 2.0
+    pub drag: Drag = .None
+    pub stroke: Vec<f64> = []
+    pub shift: Offset = Offset {}
+    pub selection: Option<Selection>
+    pub finding: bool = false
+    pub query: str = ""
+    pub hits: Vec<Hit> = []
+    pub hit: u64 = 0
+    /// Pages searched so far.
+    pub searched: u64 = 0
+    pub side: Side = .None
+    pub panel: bool = true
+    pub outline: Vec<Bookmark> = []
+    pub thumbs: ui.VList
+}
+
+/// A page on the merge and extract board. The key stays with it while it moves.
+@derive(Copy)
+pub struct Tile {
+    pub key: u64
+    pub source: u64
+    pub page: u64
+    pub turn: u64
+}
+
+pub struct Source {
+    pub id: str
+    pub name: str
+    pub handle: u64
+    pub pages: u64
+    pub range: str
+}
+
+@derive(std.Json)
+pub struct Built {
+    pub id: str
+    pub name: str
+    pub pages: u64
+    pub size: u64
+}
+
+pub struct Board {
+    pub sources: Vec<Source> = []
+    pub tiles: Vec<Tile> = []
+    pub chosen: Vec<u64> = []
+    pub undo: Vec<Vec<Tile>> = []
+    pub next_key: u64 = 1
+    pub error: str = ""
+    /// Pages in each file; 0 makes one file.
+    pub split: u64 = 0
+    pub split_text: str = "10"
+    pub busy: bool = false
+    pub built: Vec<Built> = []
+    pub notes: Vec<str> = []
+    pub list: ui.VList
+    pub columns: u64 = 6
+    /// The tile being dragged, and the place it would land.
+    pub held: u64 = 0
+    pub to: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Stage { Choose, Reading, Ready, Working, Checking, Finished, Failed }
+
+pub struct Check {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+}
+
+pub struct Compress {
+    pub stage: Stage = .Choose
+    pub id: str = ""
+    pub name: str = ""
+    pub size: u64 = 0
+    pub pages: u64 = 0
+    pub maximum: bool = false
+    pub options: papercut.OptimizeOptions
+    /// What could go, found by reading the file without changing it.
+    pub seen: Option<papercut.Report>
+    pub result: Option<papercut.Report>
+    pub result_id: str = ""
+    pub checks: Vec<Check> = []
+    pub share: f64 = 0.0
+    pub error: str = ""
+    pub open_items: bool = false
+    pub open_xmp: bool = false
+}
+
+pub enum Question {
+    RemoveDocument(str),
+    RemoveEverything,
+    DeleteNote(str),
+}
+
+pub struct State {
+    pub route: Route = .Home
+    pub w: f32 = 1180.0
+    pub h: f32 = 780.0
+    pub scale: f32 = 2.0
+    pub system_dark: bool = true
+    pub pictures: Vec<Picture> = []
+    pub entries: Vec<Entry> = []
+    pub settings: Settings
+    pub drive: str = ""
+    pub copied: bool = false
+    pub menu: str = ""
+    pub search: str = ""
+    /// The kind of document the library shows; empty shows all.
+    pub shelf: str = ""
+    pub r: Reader
+    pub board: Board
+    pub c: Compress
+    /// Notes of every document, for the annotations page.
+    pub everything: Vec<papercut.NoteFile> = []
+    pub notice: str = ""
+    pub question: Option<Question>
+    pub todo: Vec<Task> = []
+    /// Set by the main loop each turn, so updates need no clock and no luck.
+    pub now: str = ""
+    pub seed: u64 = 0
+    pub made: u64 = 0
+    /// The library list changed and is not yet on disk.
+    pub unsaved: bool = false
+}
+
+pub enum Msg {
+    Go(Route), Notice(str), Resized { w: f32, h: f32, scale: f32 }, Arrived,
+    ChooseFiles, Drive(str), OpenDirect, CopyDirect, OpenFolder(str), OpenUrl(str),
+    Open(str), OpenAt { id: str, note: str, page: u64 }, Menu(str), SaveCopy(str), Reveal(str), UseIn { id: str, route: Route },
+    Ask(Question), Answer(bool), Search(str), Shelf(str),
+    Theme(str), Depth(u64), Author(str), Dim(bool), HighlightColor(str), ShowFolder,
+    Password(str), Unlock,
+    Scroll { dx: f32, dy: f32 }, ZoomAt { dy: f32 }, Zoom(f64), Fit(u64), PageText(str), PageGo, Turn(i64), GoPage(u64),
+    Press { page: u64, x: f64, y: f64, clicks: u32 }, Pull { page: u64, x: f64, y: f64 }, Release { page: u64, x: f64, y: f64 }, Cancel,
+    Pick(Tool), Ink(str), Pen(f64), Mark(str), CopyText,
+    ChooseNote(str), NoteLine { at: u64, text: str }, NoteBreak(u64), NoteJoin(u64), Reply(str), Fold(str), FoldAll, Recolor(str), Rewidth(f64), Rekind(str), DeleteChosen,
+    Undo, Redo, NextNote(i64), Filter, OnlyKind(str), OnlyColor(str), OnlyText(str), MoreNotes,
+    Find(bool), Query(str), NextHit(i64), Side(Side), Panel, ThumbScroll(f32), Single, Slide { share: f64, held: bool }, Fullscreen,
+    ImportNotes, ExportNotes, ExportText, SaveAnnotated,
+    Mode(bool), Option(str), Start, Stop, ReportCopy, ReportSave, SaveResult, OpenResult, Again, Items, Xmp,
+    Range { source: u64, text: str }, UseRange { source: u64, add: bool }, DropSource(u64), MoveSource { source: u64, way: i64 },
+    Tap { key: u64, more: bool }, ClearTaps, Shove(i64), TurnTiles, Twice, KeepTaps(bool), BoardUndo, BoardScroll(f32), Grab(u64), Haul { x: f32, y: f32 }, LetGo { more: bool },
+    Split(u64), SplitText(str), Build, SaveBuilt(str), Fresh, Escape,
+}
+
+/// Work for the main loop, which has the machine at hand.
+pub enum Task {
+    ChooseFiles, Take(Vec<str>), Open { id: str, note: str }, CloseReader, Unlock, SaveNotes, SaveSettings, LoadEverything,
+    Select { page: u64, x0: f64, y0: f64, x1: f64, y1: f64, mode: u32 }, Finish { page: u64 }, Link { page: u64, x: f64, y: f64 },
+    Url(str), Copy(str), Reveal(str), ShowFolder, SaveCopy(str), Remove(str), RemoveEverything,
+    ImportNotes, ExportNotes, ExportText, SaveAnnotated,
+    Look(str), Start, Stop, ReportCopy, ReportSave, AddSource(str), Build,
+}
+
+pub fn State.new(seed: u64) -> State {
+    State {
+        settings: Settings {}, seed, question: .None,
+        r: Reader { list: empty_list(), thumbs: empty_list(), selection: .None },
+        board: Board { list: empty_list() },
+        c: Compress { options: LOSSLESS, seen: .None, result: .None },
+    }
+}
+
+pub const LOSSLESS: papercut.OptimizeOptions = papercut.OptimizeOptions { drop_info: false, drop_xmp: false, drop_thumbnails: false, drop_editor: false }
+pub const MAXIMUM: papercut.OptimizeOptions = papercut.OptimizeOptions { drop_info: true, drop_xmp: true, drop_thumbnails: true, drop_editor: true }
+
+pub fn empty_list() -> ui.VList { ui.VList.from(0, 0, [], [], 100.0, 100.0) }
+
+/// A list of rows this many points tall.
+pub fn list_of(heights: Vec<f32>, view: f32, over: f32) -> ui.VList {
+    ui.VList.from(heights.len(), 0, [ui.engine.units(h) for h in heights], Vec.filled(heights.len(), false), std.num.max(view, 1.0), over)
+}
+
+pub fn State.entry(s: State, id: str) -> Option<Entry> {
+    for e in s.entries { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+/// A note id no other note has: this run's random seed and a count, hashed together.
+pub fn State.fresh_id(mut s: State) -> str {
+    s.made += 1
+    let out = ""
+    for part in 0..2u64 {
+        let mix = "${s.seed} ${s.made} $part ${s.now}"
+        std.text.push_hex_u64(mut out, std.hash.wyhash(std.bytes.of_str(mix).view_of(), s.seed + part), 16)
+    }
+    out
+}

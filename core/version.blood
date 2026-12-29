@@ -1,0 +1,4 @@
+namespace papercut
+
+/// The engine's version, reported to both apps.
+pub const ENGINE_VERSION: str = "0.1.0"

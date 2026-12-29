@@ -1,0 +1,61 @@
+import { expect, fixture, openPdf, saved, selectText, test } from './helpers'
+
+test('backs up, deletes everything, and restores it', async ({ page }) => {
+  await openPdf(page, 'text.pdf')
+  await selectText(page, 'Virtual memory lets')
+  await page.getByRole('button', { name: 'Highlight in yellow' }).click()
+  await page.locator('.note textarea').fill('Remember this')
+  await page.waitForTimeout(300)
+  await page.goto('./#/settings')
+  const backup = await saved(page, () => page.getByRole('button', { name: 'Save a backup' }).click())
+  await page.getByRole('button', { name: 'Delete all documents and notes' }).click()
+  await page.getByRole('button', { name: 'Delete everything', exact: true }).click()
+  await expect(page.getByText('0 documents in this browser')).toBeVisible()
+  await page.locator('.settings input[type=file]').setInputFiles({ name: backup.name, mimeType: 'application/octet-stream', buffer: Buffer.from(backup.bytes) })
+  await expect(page.getByText('Restored 1 document and 1 note.')).toBeVisible()
+  await page.getByRole('link', { name: 'Library' }).click()
+  await page.getByRole('link', { name: /text\.pdf/ }).click()
+  await expect(page.locator('.note textarea')).toHaveValue('Remember this')
+
+  await page.goto('./#/settings')
+  const bad = Buffer.from(backup.bytes); bad[bad.length - 10] ^= 1
+  await page.locator('.settings input[type=file]').setInputFiles({ name: 'bad', mimeType: 'application/octet-stream', buffer: bad })
+  await expect(page.getByText('This is not a Papercut backup, or it is damaged.')).toBeVisible()
+})
+
+test('keeps notes when the file is dropped, and takes only the same file back', async ({ page }) => {
+  await openPdf(page, 'text.pdf')
+  await selectText(page, 'Virtual memory lets')
+  await page.getByRole('button', { name: 'Highlight in yellow' }).click()
+  await page.getByRole('link', { name: 'Library' }).click()
+  await page.getByRole('button', { name: 'Actions for text.pdf' }).click()
+  await page.getByRole('button', { name: 'Keep notes only' }).click()
+  await expect(page.getByText('file not stored')).toBeVisible()
+  await page.getByRole('link', { name: /text\.pdf/ }).click()
+  await expect(page.getByRole('heading', { name: 'Choose the file again' })).toBeVisible()
+  await page.locator('.page input[type=file]').setInputFiles(fixture('big.pdf'))
+  await expect(page.getByText(/That is a different file/)).toBeVisible()
+  await page.locator('.page input[type=file]').setInputFiles(fixture('text.pdf'))
+  await expect(page.locator('.note')).toHaveCount(1)
+})
+
+test('removes a document after asking', async ({ page }) => {
+  await openPdf(page, 'text.pdf')
+  await page.getByRole('link', { name: 'Library' }).click()
+  await page.getByRole('button', { name: 'Actions for text.pdf' }).click()
+  await page.getByRole('button', { name: 'Remove from library' }).click()
+  await page.getByRole('button', { name: 'Cancel' }).click()
+  await expect(page.locator('.doc')).toHaveCount(1)
+  await page.getByRole('button', { name: 'Actions for text.pdf' }).click()
+  await page.getByRole('button', { name: 'Remove from library' }).click()
+  await page.getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(page.getByText('The library is empty.')).toBeVisible()
+})
+
+test('the theme is remembered', async ({ page }) => {
+  await page.goto('./#/settings')
+  await page.getByLabel('Paper', { exact: true }).check()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+  await page.reload()
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+})

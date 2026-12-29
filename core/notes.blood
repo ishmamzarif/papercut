@@ -1,0 +1,212 @@
+/// Notes: the sidecar format both apps read and write, and the rules that keep a tree of notes sound.
+namespace papercut
+
+/// One annotation or one reply. Positions are in PDF points, from the page's bottom left.
+@derive(std.Json)
+pub struct Note {
+    pub id: str
+    /// The note this one answers; empty at the top level.
+    pub parent_id: str = ""
+    /// From 0.
+    pub page: u64 = 0
+    /// `highlight`, `underline`, `strikeout`, `comment`, `note`, `ink`, `rectangle`, `ellipse`,
+    /// `arrow`, `text` or `reply`.
+    pub kind: str
+    pub content: str = ""
+    pub selected_text: str = ""
+    /// `#rrggbb`.
+    pub color: str = "#ffd400"
+    /// Left, bottom, right, top; empty for a reply.
+    pub rect: Vec<f64> = []
+    /// Eight numbers for each marked line: top left, top right, bottom left, bottom right.
+    pub quads: Vec<Vec<f64>> = []
+    /// Pen strokes, or an arrow's two ends, as x and y in turn.
+    pub strokes: Vec<Vec<f64>> = []
+    pub width: f64 = 2.0
+    pub font_size: f64 = 12.0
+    /// ISO 8601 in UTC.
+    pub created_at: str = ""
+    pub updated_at: str = ""
+}
+
+@derive(std.Json)
+pub struct NoteDocument {
+    pub hash: str = ""
+    pub name: str = ""
+    pub pages: u64 = 0
+}
+
+@derive(std.Json)
+pub struct NoteFile {
+    pub format: str
+    pub version: u64
+    pub document: NoteDocument
+    pub notes: Vec<Note>
+}
+
+pub const NOTES_FORMAT: str = "papercut-notes"
+pub const NOTES_VERSION: u64 = 1
+priv const MAX_NOTES: u64 = 100_000
+priv const MAX_POINTS: u64 = 2_000_000
+
+priv const KINDS: [str; 11] = [
+    "highlight", "underline", "strikeout", "comment", "note", "ink", "rectangle", "ellipse", "arrow", "text", "reply",
+]
+
+pub struct NoteError {
+    pub message: str
+}
+
+/// Reads a notes file, refusing anything the apps could not show, and mends its tree.
+pub fn NoteFile.parse(raw: [u8]) -> NoteFile fails { NoteError } {
+    let file = std.json.decode_bytes<NoteFile>(raw) catch { e => fail NoteError { message: "This is not a Papercut notes file: ${e.format()}" } }
+    if file.format != NOTES_FORMAT { fail NoteError { message: "This is not a Papercut notes file." } }
+    if file.version > NOTES_VERSION { fail NoteError { message: "These notes come from a newer version of Papercut." } }
+    if file.notes.len() > MAX_NOTES { fail NoteError { message: "There are too many notes in this file." } }
+    let points: u64 = 0
+    for n in file.notes {
+        check_note(n)?
+        for s in n.strokes { points += s.len() }
+    }
+    if points > MAX_POINTS { fail NoteError { message: "The drawings in this file are too large." } }
+    mend_tree(mut file.notes)
+    file
+}
+
+pub fn NoteFile.to_json(f: NoteFile) -> str { std.json.encode(f) }
+
+priv fn check_note(n: Note) fails { NoteError } {
+    let known = false
+    for k in KINDS { if n.kind == k { known = true } }
+    if !known { fail NoteError { message: "A note has the unknown type \"${n.kind}\"." } }
+    if n.id.is_empty() { fail NoteError { message: "A note has no id." } }
+    if n.kind != "reply" && n.rect.len() != 4 { fail NoteError { message: "The note ${n.id} has no position." } }
+    if !parse_color(n.color).is_some() { fail NoteError { message: "The note ${n.id} has a broken colour." } }
+    let sound = all_finite(n.rect) && n.width.is_finite() && n.font_size.is_finite()
+    for q in n.quads { if q.len() != 8 || !all_finite(q) { sound = false } }
+    for s in n.strokes { if s.len() % 2 != 0 || !all_finite(s) { sound = false } }
+    if n.kind == "arrow" && (n.strokes.len() != 1 || n.strokes[0].len() != 4) { sound = false }
+    if !sound { fail NoteError { message: "The note ${n.id} has a broken position." } }
+}
+
+priv fn all_finite(xs: Vec<f64>) -> bool {
+    for x in xs { if !x.is_finite() || std.f64.abs(x) > 1000000.0 { return false } }
+    true
+}
+
+/// Red, green and blue from 0 to 255.
+pub fn parse_color(text: str) -> Option<(u8, u8, u8)> {
+    let raw = std.bytes.of_str(text)
+    if raw.len() != 7 || raw[0] != '#' { return .None }
+    let part: Vec<u8> = []
+    for i in 1..7 {
+        let b = raw[i]
+        if b >= '0' && b <= '9' { part.push(b - '0') }
+        else if b >= 'a' && b <= 'f' { part.push(b - 'a' + 10) }
+        else if b >= 'A' && b <= 'F' { part.push(b - 'A' + 10) }
+        else { return .None }
+    }
+    .Some((part[0] * 16 + part[1], part[2] * 16 + part[3], part[4] * 16 + part[5]))
+}
+
+/// Every note reachable from the top exactly once: a missing parent or a loop moves the note up.
+priv fn mend_tree(mut notes: Vec<Note>) {
+    let index = index_notes(notes)
+    for i in 0..notes.len() {
+        if notes[i].parent_id.is_empty() { continue }
+        let at = i
+        let hops: u64 = 0
+        let sound = true
+        while !notes[at].parent_id.is_empty() {
+            let up = find_note(notes, index, notes[at].parent_id)
+            let .Some(p) = up else { sound = at != i; break }
+            at = p
+            hops += 1
+            if at == i || hops > notes.len() { sound = false; break }
+        }
+        if !sound { notes[i].parent_id = "" }
+    }
+    for i in 0..notes.len() {
+        // A reply without its parent has no place on the page, so it becomes a plain note there.
+        if notes[i].kind == "reply" && notes[i].parent_id.is_empty() {
+            notes[i].kind = "note"
+            if notes[i].rect.len() != 4 { notes[i].rect = [36.0, 36.0, 60.0, 60.0] }
+        }
+    }
+}
+
+/// Positions sorted by id.
+priv fn index_notes(notes: Vec<Note>) -> Vec<u64> {
+    let index: Vec<u64> = [i for i in 0..notes.len()]
+    index.sort_by { a, b => std.text.cmp(notes[a].id, notes[b].id) }
+    index
+}
+
+priv fn find_note(notes: Vec<Note>, index: Vec<u64>, id: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = index.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.text.cmp(notes[index[mid]].id, id) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < index.len() && notes[index[lo]].id == id { .Some(index[lo]) } else { .None }
+}
+
+/// Joins two sets of notes. Where both hold a note, the one edited last wins.
+pub fn merge_notes(mine: NoteFile, theirs: NoteFile) -> NoteFile {
+    let out = mine.clone()
+    let index = index_notes(mine.notes)
+    for n in theirs.notes {
+        match find_note(mine.notes, index, n.id) {
+            .Some(i) => if std.text.cmp(n.updated_at, mine.notes[i].updated_at) is .Greater { out.notes[i] = n.clone() },
+            .None => out.notes.push(n.clone()),
+        }
+    }
+    mend_tree(mut out.notes)
+    out
+}
+
+/// The notes as an indented outline in Markdown, in reading order.
+pub fn NoteFile.to_markdown(f: NoteFile) -> str {
+    let s = "# Notes on ${if f.document.name.is_empty() { "this document" } else { f.document.name.clone() }}\n"
+    let top: Vec<u64> = []
+    for i in 0..f.notes.len() { if f.notes[i].parent_id.is_empty() { top.push(i) } }
+    top.sort_by { a, b => reading_order(f.notes[a], f.notes[b]) }
+    let page: u64 = std.u64.MAX
+    for i in top {
+        if f.notes[i].page != page {
+            page = f.notes[i].page
+            s.push("\n## Page ${page + 1}\n\n")
+        }
+        push_note(f, i, 0, mut s)
+    }
+    s
+}
+
+priv fn push_note(f: NoteFile, at: u64, depth: u64, mut s: str) {
+    let n = f.notes[at]
+    for _ in 0..depth { s.push("  ") }
+    s.push("- ")
+    if !n.selected_text.is_empty() {
+        s.push("“${one_line(n.selected_text)}”")
+        if !n.content.is_empty() { s.push(": ") }
+    }
+    if !n.content.is_empty() { s.push(one_line(n.content)) }
+    else if n.selected_text.is_empty() { s.push("(${n.kind})") }
+    s.push("\n")
+    let kids: Vec<u64> = []
+    for i in 0..f.notes.len() { if f.notes[i].parent_id == n.id { kids.push(i) } }
+    kids.sort_by { a, b => std.text.cmp(f.notes[a].created_at, f.notes[b].created_at) }
+    for k in kids { push_note(f, k, depth + 1, mut s) }
+}
+
+priv fn one_line(text: str) -> str { std.text.join(text.trim().lines(), " ") }
+
+/// By page, then from the top of the page down, then by age.
+priv fn reading_order(a: Note, b: Note) -> Ordering {
+    if a.page != b.page { return if a.page < b.page { .Less } else { .Greater } }
+    let ya = if a.rect.len() == 4 { a.rect[3] } else { 0.0 }
+    let yb = if b.rect.len() == 4 { b.rect[3] } else { 0.0 }
+    if ya != yb { return if ya > yb { .Less } else { .Greater } }
+    std.text.cmp(a.created_at, b.created_at)
+}

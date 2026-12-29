@@ -1,0 +1,102 @@
+/// Google Drive links: which file one names, and the address that opens it natively.
+namespace papercut.drive
+
+@derive(Eq, Show)
+pub enum Link {
+    File(str)
+    Folder(str)
+    /// A Google Docs, Sheets or Slides document, which is not a stored PDF.
+    Editor(str)
+    /// A Drive link whose id is missing or damaged.
+    BadId
+    /// Not a Google Drive address at all.
+    NotDrive
+}
+
+const MIN_ID: u64 = 10
+const MAX_ID: u64 = 128
+
+/// Classifies a pasted link. A folder is never mistaken for a file.
+pub fn parse(input: str) -> Link {
+    let text = input.trim()
+    let rest = strip_scheme(text)
+    let (host, tail) = split_host(rest)
+    let host_name = std.text.ascii_lower_str(host)
+    let on_drive = host_name == "drive.google.com" || host_name == "drive.usercontent.google.com"
+    let on_docs = host_name == "docs.google.com"
+    if !on_drive && !on_docs { return .NotDrive }
+    let path = before(before(tail, "#"), "?")
+    let parts = [p.clone() for p in path.split("/") if !p.is_empty()]
+    for i in 0..parts.len() {
+        let name = parts[i]
+        if name == "folders" { return checked(after_part(parts, i), true) }
+        if name == "d" && i > 0 {
+            if parts[0] == "file" { return checked(after_part(parts, i), false) }
+            if on_docs {
+                let id = after_part(parts, i)
+                return if is_id(id) { .Editor(id) } else { .BadId }
+            }
+        }
+    }
+    let id = query_value(tail, "id")
+    if path.contains("folderview") || path.contains("embeddedfolderview") { return checked(id, true) }
+    if id.is_empty() { .BadId } else { checked(id, false) }
+}
+
+/// Opens the PDF itself in the browser rather than Drive's preview page.
+pub fn direct_url(id: str) -> str { "https://drive.google.com/uc?print=false&id=$id" }
+
+pub fn folder_url(id: str) -> str { "https://drive.google.com/drive/folders/$id" }
+
+priv fn checked(id: str, folder: bool) -> Link {
+    if !is_id(id) { return .BadId }
+    if folder { .Folder(id.clone()) } else { .File(id.clone()) }
+}
+
+priv fn is_id(id: str) -> bool {
+    if id.len() < MIN_ID || id.len() > MAX_ID { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn strip_scheme(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.starts_with("https://") { return text[8..text.len()].clone() }
+    if lower.starts_with("http://") { return text[7..text.len()].clone() }
+    text.clone()
+}
+
+/// The host, and everything from the first `/`, `?` or `#` on. A user name or port is not Drive.
+priv fn split_host(rest: str) -> (str, str) {
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == '/' || c == '?' || c == '#' {
+            return (rest[0..i].clone(), rest[i..rest.len()].clone())
+        }
+    }
+    (rest.clone(), "")
+}
+
+priv fn before(text: str, mark: str) -> str {
+    let at = text.find(mark) catch { _ => return text.clone() }
+    text[0..at].clone()
+}
+
+priv fn after_part(parts: Vec<str>, i: u64) -> str {
+    if i + 1 < parts.len() { parts[i + 1].clone() } else { "" }
+}
+
+priv fn query_value(tail: str, key: str) -> str {
+    let clean = before(tail, "#")
+    let at = clean.find("?") catch { _ => return "" }
+    let query = clean[at + 1..clean.len()].clone()
+    let want = "$key="
+    for pair in query.split("&") {
+        if pair.starts_with(want) { return pair[want.len()..pair.len()].clone() }
+    }
+    ""
+}

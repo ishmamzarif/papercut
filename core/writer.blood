@@ -1,0 +1,325 @@
+/// Writing PDFs: values copied between documents with their references renumbered, and a file
+/// builder that packs small objects into compressed object streams.
+namespace papercut
+
+/// A reference to an object that is deliberately left behind.
+pub const DROPPED: u32 = 0xFFFF_FFFF
+
+/// Objects per object stream. Readers unpack a whole stream to reach one object.
+priv const PACK: u64 = 200
+
+/// How the references of one source document map to the file being written.
+pub struct Copier {
+    /// Old number to new number; 0 means not needed yet.
+    pub map: Vec<u32>
+    /// Old numbers waiting to be written.
+    pub queue: Vec<u32>
+    /// Old number to the identical object that stands in for it.
+    pub canon: Vec<u32>
+    /// Writes references as they are and gives out no numbers.
+    pub verbatim: bool
+}
+
+pub fn Copier.new(objects: u64) -> Copier {
+    Copier { map: Vec.filled(objects + 1, 0), queue: [], canon: [], verbatim: false }
+}
+
+pub fn Copier.verbatim() -> Copier {
+    Copier { map: [], queue: [], canon: [], verbatim: true }
+}
+
+pub fn Copier.stand_in(c: Copier, num: u32) -> u32 {
+    if num.to_u64() < c.canon.len() { c.canon[num.to_u64()] } else { num }
+}
+
+/// The new number for `num`, handing one out and queueing the object the first time.
+pub fn Copier.number(mut c: Copier, mut sink: Sink, num: u32) -> u32 {
+    let n = c.stand_in(num).to_u64()
+    if n >= c.map.len() { return DROPPED }
+    if c.map[n] == 0 {
+        c.map[n] = sink.reserve()
+        c.queue.push(n.to_u32())
+    }
+    c.map[n]
+}
+
+/// What `num` became: its new number, 0 when not needed yet, or `DROPPED`.
+pub fn Copier.place(c: Copier, num: u32) -> u32 {
+    if num.to_u64() < c.map.len() { c.map[num.to_u64()] } else { DROPPED }
+}
+
+pub fn Copier.set_place(mut c: Copier, num: u32, new: u32) {
+    if num.to_u64() < c.map.len() { c.map[num.to_u64()] = new }
+}
+
+/// Whether `num` has been given a place in the new file.
+pub fn Copier.kept(c: Copier, num: u32) -> bool {
+    let n = c.stand_in(num).to_u64()
+    n < c.map.len() && c.map[n] != 0 && c.map[n] != DROPPED
+}
+
+@derive(Copy)
+priv enum Place {
+    Missing,
+    At { at: u64 },
+    Packed { from: u64, len: u64 },
+}
+
+/// The file being written.
+pub struct Sink {
+    pub out: std.bytes.Bytes
+    priv places: Vec<Place>
+    priv small: std.bytes.Bytes
+    /// Counts what would be written without keeping it.
+    pub dry: bool
+}
+
+pub fn Sink.new(major: u8, minor: u8, dry: bool) -> Sink {
+    let out = std.bytes.Bytes.new()
+    // Object streams need 1.5.
+    let old = major < 2 && minor < 5
+    out.push_str("%PDF-${if old { 1 } else { major }}.${if old { 5 } else { minor }}\n%")
+    for _ in 0..4 { out.push_byte(0xE2) }
+    out.push_byte('\n')
+    Sink { out, places: [], small: std.bytes.Bytes.new(), dry }
+}
+
+pub fn Sink.reserve(mut s: Sink) -> u32 {
+    s.places.push(.Missing)
+    s.places.len().to_u32()
+}
+
+pub fn Sink.count(s: Sink) -> u64 { s.places.len() }
+
+/// Stores a finished non-stream object.
+pub fn Sink.put(mut s: Sink, num: u32, body: [u8]) {
+    if s.dry { return }
+    s.places[num.to_u64() - 1] = .Packed { from: s.small.len(), len: body.len() }
+    s.small.push_bytes(body)
+}
+
+/// Stores a stream. `dict` is the inside of its dictionary, without `/Length`.
+pub fn Sink.put_stream(mut s: Sink, num: u32, dict: [u8], body: [u8]) {
+    if s.dry { return }
+    s.places[num.to_u64() - 1] = .At { at: s.out.len() }
+    s.out.push_u64(num.to_u64())
+    s.out.push_str(" 0 obj\n<<")
+    s.out.push_bytes(dict)
+    s.out.push_str("/Length ")
+    s.out.push_u64(body.len())
+    s.out.push_str(">>\nstream\n")
+    s.out.push_bytes(body)
+    s.out.push_str("\nendstream\nendobj\n")
+}
+
+/// Packs what is waiting, then writes the cross-reference stream. `trailer` holds `/Root` and friends.
+pub fn Sink.finish(mut s: Sink, trailer: [u8]) {
+    let small: Vec<u32> = []
+    for i in 0..s.places.len() {
+        if s.places[i] is .Packed { .. } { small.push(i.to_u32() + 1) }
+    }
+    // Rows are type, offset or container, index.
+    let rows: Vec<(u8, u64, u64)> = Vec.filled(s.places.len() + 1, (0, 0, 0))
+    let from: u64 = 0
+    while from < small.len() {
+        let to = std.num.min<u64>(from + PACK, small.len())
+        let head = std.bytes.Bytes.new()
+        let body = std.bytes.Bytes.new()
+        let box = s.reserve()
+        rows.push((0, 0, 0))
+        for i in from..to {
+            let num = small[i]
+            if s.places[num.to_u64() - 1] is .Packed { from: at, len } {
+                head.push_u64(num.to_u64())
+                head.push_byte(' ')
+                head.push_u64(body.len())
+                head.push_byte(' ')
+                body.push_bytes(s.small.view_of()[at..at + len])
+                body.push_byte('\n')
+            }
+            rows[num.to_u64()] = (2, box.to_u64(), i - from)
+        }
+        let first = head.len()
+        head.push_bytes(body.view_of())
+        let packed = std.compress.deflate.deflate_zlib_level(head.view_of(), 9)
+        let dict = "/Type/ObjStm/N ${to - from}/First $first/Filter/FlateDecode"
+        s.put_stream(box, std.bytes.of_str(dict).view_of(), packed.view_of())
+        from = to
+    }
+    let own = s.reserve()
+    rows.push((0, 0, 0))
+    let start = s.out.len()
+    s.places[own.to_u64() - 1] = .At { at: start }
+    for i in 0..s.places.len() {
+        if s.places[i] is .At { at } { rows[i + 1] = (1, at, 0) }
+    }
+    let width = byte_width(start)
+    let table = std.bytes.Bytes.with_capacity(rows.len() * (width + 4))
+    let row_len = width + 3
+    let last: Vec<u8> = Vec.filled(row_len, 0)
+    for r in 0..rows.len() {
+        let (kind, field, index) = rows[r]
+        let row: Vec<u8> = [kind]
+        for k in 0..width { row.push(((field >> ((width - 1 - k) * 8)) & 0xFF).to_u8()) }
+        row.push(((index >> 8) & 0xFF).to_u8())
+        row.push((index & 0xFF).to_u8())
+        table.push_byte(2)
+        for k in 0..row_len { table.push_byte(std.u8.wrapping_sub(row[k], last[k])) }
+        last = move row
+    }
+    let packed = std.compress.deflate.deflate_zlib_level(table.view_of(), 9)
+    let dict = std.bytes.Bytes.new()
+    dict.push_str("/Type/XRef/Size ${rows.len()}/W[1 $width 2]/Filter/FlateDecode")
+    dict.push_str("/DecodeParms<</Predictor 12/Columns $row_len>>")
+    dict.push_bytes(trailer)
+    s.put_stream(own, dict.view_of(), packed.view_of())
+    s.out.push_str("startxref\n$start\n%%EOF\n")
+}
+
+priv fn byte_width(n: u64) -> u64 {
+    let w: u64 = 1
+    while w < 8 && (n >> (w * 8)) != 0 { w += 1 }
+    w
+}
+
+/// Writes a name with the bytes PDF reserves escaped.
+pub fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
+    out.push_byte('/')
+    for b in name {
+        let plain = b > 32 && b < 127 && b != '#' && b != '/' && b != '(' && b != ')' && b != '<'
+            && b != '>' && b != '[' && b != ']' && b != '{' && b != '}' && b != '%'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('#')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// Writes a string, escaping only what would change its meaning.
+pub fn push_string(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('(')
+    for b in text {
+        if b == '(' || b == ')' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(')')
+}
+
+/// Separates two values that would otherwise run together.
+priv fn push_gap(mut out: std.bytes.Bytes) {
+    if out.len() == 0 { return }
+    let b = out.view_of()[out.len() - 1]
+    let closed = b == '[' || b == ']' || b == '>' || b == '<' || b == '(' || b == ')' || std.bytes.is_space(b)
+    if !closed { out.push_byte(' ') }
+}
+
+/// Arrays of these keys list objects, so a dropped one is left out instead of becoming null.
+priv fn lists_objects(key: [u8]) -> bool {
+    std.bytes.eq(key, "Kids") || std.bytes.eq(key, "Fields") || std.bytes.eq(key, "Annots") || std.bytes.eq(key, "CO")
+}
+
+/// Copies one value into `out`, renumbering references through `c`.
+pub fn copy_value(
+    data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, mut c: Copier, mut sink: Sink, mut out: std.bytes.Bytes,
+) fails { pdf.Error } {
+    copy_inner(data, mut doc, id, mut c, mut sink, mut out, false, 0)?
+}
+
+priv fn copy_inner(
+    data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, mut c: Copier, mut sink: Sink, mut out: std.bytes.Bytes,
+    prune: bool, depth: u64,
+) fails { pdf.Error } {
+    if depth > pdf.MAX_DEPTH { fail .DepthLimitExceeded }
+    match pdf.arena_get(doc.arena, id) {
+        .Null => { push_gap(mut out); out.push_str("null") },
+        .Bool(b) => { push_gap(mut out); out.push_str(if b { "true" } else { "false" }) },
+        .Int(v) => { push_gap(mut out); out.push_i64(v) },
+        .Real(span) => {
+            push_gap(mut out)
+            pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+        },
+        .Str(span) => push_string(mut out, span_bytes(data, doc, span).view_of()),
+        .Name(span) => push_name(mut out, span_bytes(data, doc, span).view_of()),
+        .Ref { num, gen } => copy_ref(data, mut doc, id, num, gen, mut c, mut sink, mut out, prune)?,
+        .Array { .. } => {
+            out.push_byte('[')
+            for item in elements(doc, id) {
+                copy_inner(data, mut doc, item, mut c, mut sink, mut out, prune, depth + 1)?
+            }
+            out.push_byte(']')
+        },
+        .Dict { .. } => {
+            out.push_str("<<")
+            copy_entries_inner(data, mut doc, id, [], mut c, mut sink, mut out, depth)?
+            out.push_str(">>")
+        },
+        .Stream { .. } => fail .Unsupported { what: "a stream inside another object" },
+    }
+}
+
+priv fn copy_ref(
+    data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, num: u32, gen: u16, mut c: Copier, mut sink: Sink,
+    mut out: std.bytes.Bytes, prune: bool,
+) fails { pdf.Error } {
+    if c.verbatim {
+        push_gap(mut out)
+        out.push_str("$num $gen R")
+        return
+    }
+    // A reference to nothing means null; writing it that way keeps the new file free of dangling ones.
+    let known = c.kept(num)
+    let target = if known { id } else { pdf.resolve_obj(data, mut doc, id)? }
+    let new = if !known && pdf.arena_get(doc.arena, target) is .Null { DROPPED } else { c.number(mut sink, num) }
+    if new == DROPPED {
+        if !prune { push_gap(mut out); out.push_str("null") }
+        return
+    }
+    push_gap(mut out)
+    out.push_str("$new 0 R")
+}
+
+/// Copies the entries of a dictionary or stream dictionary except those in `skip`, without brackets.
+pub fn copy_entries(
+    data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, skip: [str], mut c: Copier, mut sink: Sink,
+    mut out: std.bytes.Bytes,
+) fails { pdf.Error } {
+    copy_entries_inner(data, mut doc, id, skip, mut c, mut sink, mut out, 0)?
+}
+
+priv fn copy_entries_inner(
+    data: [u8], mut doc: pdf.Doc, id: pdf.ObjId, skip: [str], mut c: Copier, mut sink: Sink,
+    mut out: std.bytes.Bytes, depth: u64,
+) fails { pdf.Error } {
+    for e in entries(doc, id) {
+        let key = span_bytes(data, doc, e.key)
+        if is_in(skip, key.view_of()) { continue }
+        push_name(mut out, key.view_of())
+        copy_inner(data, mut doc, e.val, mut c, mut sink, mut out, lists_objects(key.view_of()), depth + 1)?
+    }
+}
+
+priv fn is_in(list: [str], key: [u8]) -> bool {
+    for s in list {
+        if std.bytes.eq(std.bytes.of_str(s).view_of(), key) { return true }
+    }
+    false
+}
+
+/// A value written with its original references, for comparing and measuring.
+pub fn as_written(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> Vec<u8> fails { pdf.Error } {
+    let c = Copier.verbatim()
+    let sink = Sink.new(1, 5, true)
+    let out = std.bytes.Bytes.new()
+    if pdf.arena_get(doc.arena, id) is .Stream { .. } {
+        copy_entries(data, mut doc, id, ["Length"], mut c, mut sink, mut out)?
+    } else {
+        copy_value(data, mut doc, id, mut c, mut sink, mut out)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

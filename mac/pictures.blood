@@ -1,0 +1,151 @@
+/// Pictures of pages, kept in the window's numbered image slots: the first few for the pages being
+/// read, the rest for thumbnails.
+namespace papercut_mac
+
+pub const PAGE_SLOTS: u64 = 12
+pub const ALL_SLOTS: u64 = 60
+
+/// What one slot shows.
+@derive(Copy)
+pub struct Picture {
+    pub handle: u64 = 0
+    pub page: u64 = 0
+    pub turn: u64 = 0
+    pub zoom: f64 = 0.0
+    /// How far the page is moved sideways; for a tile, its height.
+    pub pan: f64 = 0.0
+    pub wide: f64 = 0.0
+    pub rev: u64 = 0
+}
+
+pub struct Wanted {
+    pub what: Picture
+    pub w: u64
+    pub h: u64
+}
+
+pub fn State.forget_pictures(mut s: State, handle: u64) { for p in mut s.pictures { if p.handle == handle { p = Picture {} } } }
+
+/// The slot showing this page at all, even at another zoom.
+pub fn State.picture_of(s: State, handle: u64, page: u64, turn: u64, big: bool) -> ui.ImageId {
+    let (from, to) = if big { (0u64, PAGE_SLOTS) } else { (PAGE_SLOTS, ALL_SLOTS) }
+    for i in from..std.num.min(to, s.pictures.len()) {
+        let p = s.pictures[i]
+        if p.handle == handle && handle != 0 && p.page == page && p.turn == turn {
+            if ui.ExternalSlot.new(i.to_u32() + 1) is .Some(slot) { return ui.ImageId.external(slot) }
+        }
+    }
+    ui.ImageId.none()
+}
+
+/// The size of the picture of a page as read, in points: never wider than the room for it.
+pub fn State.page_size(s: State, page: u64) -> (f64, f64) {
+    let (w, h) = s.r.boxes[page].shown()
+    let (room, _) = s.r.room(s.w, s.h)
+    (std.num.min(w * s.r.zoom, room.to_f64()), h * s.r.zoom)
+}
+
+priv fn State.wanted_pages(s: State) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    if s.route != .Reader || s.r.boxes.is_empty() { return out }
+    let at = s.r.list.shown()
+    for i in at.first..std.num.min(at.end, s.r.boxes.len()) {
+        if out.len() >= PAGE_SLOTS { break }
+        let (w, h) = s.page_size(i)
+        let what = Picture { handle: s.r.handle, page: i, zoom: s.r.zoom, pan: s.r.pan_on(i), wide: w, rev: s.r.revs[i] }
+        out.push(Wanted { what, w: px(w, s.scale), h: px(h, s.scale) })
+    }
+    out
+}
+
+priv fn px(points: f64, scale: f32) -> u64 { std.num.clamp((points * scale.to_f64()).round(), 1.0, 16_000.0).to_u64() }
+
+/// How big a thumbnail is inside a square of `side` points.
+pub fn thumb_size(b: PageBox, turn: u64, side: f64) -> (f64, f64) {
+    let (w, h) = b.shown()
+    let (w, h) = if turn % 180 == 0 { (w, h) } else { (h, w) }
+    let by = side / std.num.max(w, h)
+    (w * by, h * by)
+}
+
+/// The size of a tile's picture. The page's shape is remembered with its picture.
+pub fn State.tile_size(s: State, handle: u64, t: Tile) -> (f32, f32) {
+    for i in PAGE_SLOTS..std.num.min(ALL_SLOTS, s.pictures.len()) {
+        let p = s.pictures[i]
+        if p.handle == handle && p.page == t.page && p.turn == t.turn { return (p.wide.to_f32(), p.pan.to_f32()) }
+    }
+    (106.0, 138.0)
+}
+
+priv fn State.wanted_thumbs(s: State) -> Vec<Wanted> needs { Kit } {
+    let out: Vec<Wanted> = []
+    if s.route == .Reader && s.r.side == .Pages && !s.r.boxes.is_empty() {
+        let at = s.r.thumbs.shown()
+        for i in at.first..std.num.min(at.end, s.r.boxes.len()) {
+            let (w, h) = thumb_size(s.r.boxes[i], 0, 138.0)
+            out.push(Wanted { what: Picture { handle: s.r.handle, page: i }, w: px(w, s.scale), h: px(h, s.scale) })
+        }
+    }
+    if s.route == .Merge || s.route == .Extract {
+        let at = s.board.list.shown()
+        for i in at.first * s.board.columns..std.num.min(at.end * s.board.columns, s.board.tiles.len()) {
+            let t = s.board.tiles[i]
+            let h = s.board.sources[t.source].handle
+            let (w, tall) = thumb_size(read_box(h, t.page), t.turn, 138.0)
+            out.push(Wanted { what: Picture { handle: h, page: t.page, turn: t.turn, wide: w, pan: tall }, w: px(w, s.scale), h: px(tall, s.scale) })
+        }
+    }
+    out
+}
+
+/// Draws one picture that is missing or out of date. Returns whether it did.
+pub fn draw_one(mut win: ui.Window, mut s: State) -> bool needs { ui.WindowHost, Kit } {
+    if s.pictures.len() < ALL_SLOTS { s.pictures = Vec.filled(ALL_SLOTS, Picture {}) }
+    draw_first(mut win, mut s, s.wanted_pages(), 0, PAGE_SLOTS) || draw_first(mut win, mut s, s.wanted_thumbs(), PAGE_SLOTS, ALL_SLOTS)
+}
+
+priv fn same_page(a: Picture, b: Picture) -> bool { a.handle == b.handle && a.page == b.page && a.turn == b.turn }
+
+priv fn draw_first(mut win: ui.Window, mut s: State, wanted: Vec<Wanted>, from: u64, to: u64) -> bool needs { ui.WindowHost, Kit } {
+    for need in wanted {
+        let mine: Option<u64> = .None
+        for i in from..to { if same_page(s.pictures[i], need.what) { mine = .Some(i) } }
+        if mine is .Some(i) {
+            let p = s.pictures[i]
+            if p.zoom == need.what.zoom && p.pan == need.what.pan && p.wide == need.what.wide && p.rev == need.what.rev { continue }
+        }
+        // Otherwise take over a slot nobody needs now.
+        if mine is .None {
+            for i in from..to {
+                let idle = true
+                for other in wanted { if same_page(s.pictures[i], other.what) { idle = false } }
+                if idle { mine = .Some(i); break }
+            }
+        }
+        let .Some(at) = mine else { continue }
+        let .Some(slot) = ui.ExternalSlot.new(at.to_u32() + 1) else { return false }
+        let what = need.what
+        let big = to == PAGE_SLOTS
+        let notes = if big { page_notes(s.r, what.page) } else { "" }
+        let pixels: Vec<u8> = Vec.filled(need.w * need.h * 4, 255)
+        let b = read_box(what.handle, what.page)
+        let (shown, _) = b.shown()
+        let (across, _) = if what.turn % 180 == 0 { b.shown() } else { (b.shown().1, shown) }
+        let scale = if big { what.zoom * s.scale.to_f64() } else { need.w.to_f64() / across }
+        let left = if big { what.pan / what.zoom } else { 0.0 }
+        let dim: u32 = if big && s.settings.dim_pages { 1 } else { 0 }
+        // A page that cannot be drawn stays white rather than being tried again for ever.
+        let _ = Kit.render(what.handle, what.page, what.turn.to_u32(), scale, left, need.w, need.h, dim, std.bytes.of_str(notes).view_of(), mut pixels)
+        let _ = win.upload_external(slot, pixels.view_of(), need.w, need.h, .Bgra8)
+        s.pictures[at] = what
+        return true
+    }
+    false
+}
+
+/// The notes to draw on a page. One being dragged is left out: it is drawn live instead.
+priv fn page_notes(r: Reader, page: u64) -> str {
+    let on: Vec<papercut.Note> = []
+    for n in r.notes { if n.page == page && n.rect.len() == 4 { on.push(n.clone()) } }
+    if on.is_empty() { "" } else { std.json.encode(on) }
+}

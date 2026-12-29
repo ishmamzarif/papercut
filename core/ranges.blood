@@ -1,0 +1,94 @@
+/// Page selections typed by a person: `1-10, 25, 100-200`.
+namespace papercut.ranges
+
+/// Why a selection was refused. `at` is the byte offset of the part at fault.
+@derive(Eq, Show)
+pub enum Error {
+    Empty
+    BadCharacter { at: u64 }
+    Malformed { part: str }
+    PageZero { part: str }
+    PastEnd { page: u64, total: u64 }
+    Reversed { from: u64, to: u64 }
+    TooMany
+}
+
+/// The longest selection accepted, so `1-9999999` repeated cannot exhaust memory.
+pub const MAX_SELECTED: u64 = 200_000
+
+/// A sentence for the person who typed the selection.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Empty => "Type at least one page, such as 1-10."
+        .BadCharacter { at } => "Character ${at + 1} isn't allowed. Use numbers, commas and dashes."
+        .Malformed(part) => "\"$part\" isn't a page or a range. Try 5 or 5-12."
+        .PageZero(part) => "\"$part\" includes page 0. Pages start at 1."
+        .PastEnd { page, total } => "Page $page doesn't exist. This document has $total pages."
+        .Reversed { from, to } => "$from-$to runs backwards. Did you mean $to-$from?"
+        .TooMany => "That selects too many pages at once."
+    }
+}
+
+/// Reads `spec` as zero-based page indexes in the order written. Repeats stay when `keep_repeats`.
+pub fn parse(spec: str, total: u64, keep_repeats: bool) -> Vec<u64> fails { Error } {
+    let text = normalize_dashes(spec)
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let ok = (c >= '0' && c <= '9') || c == ',' || c == '-' || c == ' ' || c == '\t' || c == '\n' || c == '\r'
+        if !ok { fail .BadCharacter { at: i } }
+    }
+    let picked: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(total, false)
+    for raw in text.split(",") {
+        let part = raw.trim()
+        if part.is_empty() { continue }
+        let (from, to) = bounds(part)?
+        if from == 0 || to == 0 { fail .PageZero { part: part.clone() } }
+        if from > to { fail .Reversed { from, to } }
+        if to > total { fail .PastEnd { page: if from > total { from } else { to }, total } }
+        for page in from..=to {
+            if seen[page - 1] && !keep_repeats { continue }
+            if picked.len() >= MAX_SELECTED { fail .TooMany }
+            seen[page - 1] = true
+            picked.push(page - 1)
+        }
+    }
+    if picked.is_empty() { fail .Empty }
+    picked
+}
+
+/// Writes zero-based indexes back as the shortest selection that `parse` reads the same way.
+pub fn format(pages: [u64]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < pages.len() {
+        let j = i
+        while j + 1 < pages.len() && pages[j + 1] == pages[j] + 1 { j += 1 }
+        if !out.is_empty() { out.push(", ") }
+        out.push_u64(pages[i] + 1)
+        if j > i {
+            out.push("-")
+            out.push_u64(pages[j] + 1)
+        }
+        i = j + 1
+    }
+    out
+}
+
+/// Word processors and phones type en and em dashes for `-`.
+priv fn normalize_dashes(spec: str) -> str {
+    spec.replace("–", "-").replace("—", "-")
+}
+
+priv fn bounds(part: str) -> (u64, u64) fails { Error } {
+    let ends = part.split("-")
+    if ends.len() > 2 { fail .Malformed { part: part.clone() } }
+    let from = number(ends[0].trim(), part)?
+    let to = if ends.len() == 2 { number(ends[1].trim(), part)? } else { from }
+    (from, to)
+}
+
+priv fn number(text: str, part: str) -> u64 fails { Error } {
+    std.num.parse_u64(text) catch { _ => fail .Malformed { part: part.clone() } }
+}

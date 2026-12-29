@@ -1,0 +1,675 @@
+/// Merge, extract, reorder, duplicate and split: all of them build a new PDF from a list of pages.
+namespace papercut
+
+/// One page of the result.
+@derive(Copy, std.Json)
+pub struct Pick {
+    /// Which source file, from 0.
+    pub source: u64
+    /// Which of its pages, from 0.
+    pub page: u64
+    /// Extra clockwise rotation: 0, 90, 180 or 270.
+    pub rotate: i64
+}
+
+@derive(std.Json)
+pub struct AssembleReport {
+    pub pages: u64
+    pub links_kept: u64
+    /// Links left out because their target page was.
+    pub links_dropped: u64
+    pub bookmarks_kept: u64
+    pub bookmarks_dropped: u64
+    /// Form fields on repeated pages, which keep their look but cannot be filled in.
+    pub fields_flattened: u64
+    /// What the new file could not carry over, in plain sentences.
+    pub notes: Vec<str>
+}
+
+/// One source document while its pages are being copied.
+priv struct Part {
+    data: Vec<u8>
+    name: str
+    doc: pdf.Doc
+    copier: Copier
+    pages: Vec<pdf.PageInfo>
+    /// Object number to page index plus one.
+    page_of: Vec<u32>
+    dests: Vec<NamedDest>
+    used: Vec<bool>
+    /// The new number of the first copy of each page; 0 when the page is not used.
+    page_num: Vec<u32>
+    root: pdf.ObjId
+    /// Top-level form fields, which move under `wrapper` when several files have forms.
+    fields: Vec<u32>
+    wrapper: u32
+}
+
+/// Sorted by name, so lookups can halve.
+priv struct NamedDest {
+    name: Vec<u8>
+    dest: pdf.ObjId
+}
+
+priv struct Node {
+    /// Title, colour and target, ready to write.
+    body: Vec<u8>
+    open: bool
+    kids: Vec<Node>
+}
+
+priv const MAX_BOOKMARKS: u64 = 200_000
+priv const TREE_WIDTH: u64 = 128
+
+/// Builds a new PDF from `picks`, in order. Sources are read, never changed.
+pub fn assemble(sources: Vec<(str, Vec<u8>)>, picks: [Pick]) -> (Vec<u8>, AssembleReport) fails { pdf.Error } {
+    if picks.len() == 0 { fail .InvalidPageRange { msg: "choose at least one page" } }
+    let report = AssembleReport { pages: picks.len(), links_kept: 0, links_dropped: 0, bookmarks_kept: 0, bookmarks_dropped: 0, fields_flattened: 0, notes: [] }
+    let parts: Vec<Part> = []
+    let major: u8 = 1
+    let minor: u8 = 5
+    for i in 0..sources.len() {
+        let part = open_part(sources[i].1.clone(), sources[i].0.clone())?
+        let v = part.doc.version
+        if v.major > major || (v.major == major && v.minor > minor) { major = v.major; minor = v.minor }
+        parts.push(move part)
+    }
+    let sink = Sink.new(major, minor, false)
+    let catalog = sink.reserve()
+    let tree = sink.reserve()
+
+    // Decide every page's number first, so links between pages resolve whichever way they point.
+    let numbers: Vec<u32> = []
+    for p in picks {
+        if p.source >= parts.len() { fail .InvalidPageRange { msg: "a page names a file that is not there" } }
+        if p.page >= parts[p.source].pages.len() { fail .InvalidPageRange { msg: "page ${p.page + 1} does not exist" } }
+        let num = sink.reserve()
+        numbers.push(num)
+        if !parts[p.source].used[p.page] {
+            parts[p.source].used[p.page] = true
+            parts[p.source].page_num[p.page] = num
+        }
+    }
+    let used_parts: u64 = 0
+    let forms: u64 = 0
+    for part in mut parts {
+        prepare_part(mut part)?
+        if part.used.contains(true) { used_parts += 1 }
+        if part.used.contains(true) && !part.fields.is_empty() { forms += 1 }
+    }
+    if forms > 1 {
+        for part in mut parts {
+            if part.used.contains(true) && !part.fields.is_empty() { part.wrapper = sink.reserve() }
+        }
+    }
+
+    // Pages, in groups so a long book does not become one enormous list.
+    let groups: Vec<u32> = []
+    let group_count = (picks.len() + TREE_WIDTH - 1) / TREE_WIDTH
+    for _ in 0..group_count { groups.push(sink.reserve()) }
+    for i in 0..picks.len() {
+        let p = picks[i]
+        let first = parts[p.source].page_num[p.page] == numbers[i]
+        copy_page(mut parts[p.source], p, numbers[i], groups[i / TREE_WIDTH], first, mut sink, mut report)?
+    }
+    for g in 0..groups.len() {
+        let from = g * TREE_WIDTH
+        let to = std.num.min<u64>(from + TREE_WIDTH, picks.len())
+        let body = std.bytes.Bytes.new()
+        body.push_str("<</Type/Pages/Parent $tree 0 R/Count ${to - from}/Kids[")
+        for i in from..to { body.push_str("${numbers[i]} 0 R ") }
+        body.push_str("]>>")
+        sink.put(groups[g], body.view_of())
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Pages/Count ${picks.len()}/Kids[")
+    for g in groups { body.push_str("$g 0 R ") }
+    body.push_str("]>>")
+    sink.put(tree, body.view_of())
+
+    let root = std.bytes.Bytes.new()
+    root.push_str("<</Type/Catalog/Pages $tree 0 R")
+    write_bookmarks(mut parts, used_parts > 1, mut sink, mut root, mut report)?
+    write_forms(mut parts, forms, mut sink, mut root, mut report)?
+    write_layers(mut parts, mut sink, mut root)?
+    write_catalog_extras(mut parts, used_parts, mut sink, mut root, mut report)?
+    root.push_str(">>")
+    sink.put(catalog, root.view_of())
+
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_str("/Root $catalog 0 R")
+    if used_parts == 1 {
+        for part in mut parts {
+            if !part.used.contains(true) { continue }
+            if part.doc.info_ref is .Some((num, _)) {
+                let new = part.copier.number(mut sink, num)
+                if new != DROPPED { trailer.push_str("/Info $new 0 R") }
+            }
+        }
+    }
+    for part in mut parts { drain(mut part, mut sink)? }
+    sink.finish(trailer.view_of())
+    let out = std.mem.replace(mut sink.out, std.bytes.Bytes.new())
+    (std.bytes.Bytes.into_vec(move out), report)
+}
+
+priv fn open_part(move data: Vec<u8>, move name: str) -> Part fails { pdf.Error } {
+    let view = data.view_of()
+    let doc = pdf.parse_doc(view)?
+    let pages = pdf.collect_pages(view, mut doc)?
+    let size = object_limit(view, mut doc)
+    let page_of: Vec<u32> = Vec.filled(size + 1, 0)
+    for i in 0..pages.len() {
+        let n = pages[i].obj_num.to_u64()
+        if n < page_of.len() { page_of[n] = i.to_u32() + 1 }
+    }
+    let .Some((num, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let root = pdf.get_obj(view, mut doc, num)?
+    let count = pages.len()
+    Part {
+        data: move data, name: move name, doc: move doc, copier: Copier.new(size), pages: move pages, page_of: move page_of,
+        dests: [], used: Vec.filled(count, false), page_num: Vec.filled(count, 0), root, fields: [], wrapper: 0,
+    }
+}
+
+/// Marks what stays behind before anything is copied, and gathers named link targets.
+priv fn prepare_part(mut part: Part) fails { pdf.Error } {
+    if !part.used.contains(true) { return }
+    for i in 0..part.pages.len() {
+        let num = part.pages[i].obj_num.to_u64()
+        if num < part.copier.map.len() { part.copier.map[num] = if part.used[i] { part.page_num[i] } else { DROPPED } }
+    }
+    for i in 0..part.pages.len() {
+        if part.used[i] { continue }
+        let page = pdf.get_obj(part.data.view_of(), mut part.doc, part.pages[i].obj_num)?
+        for raw in annotations(part.data.view_of(), mut part.doc, page)? {
+            if pdf.arena_get(part.doc.arena, raw) is .Ref { num, .. } && num.to_u64() < part.copier.map.len() {
+                part.copier.set_place(num, DROPPED)
+            }
+        }
+    }
+    let data = part.data.view_of()
+    if lookup(data, mut part.doc, part.root, "Dests")? is .Some(old) {
+        for e in entries(part.doc, old) { part.dests.push(NamedDest { name: span_bytes(data, part.doc, e.key), dest: e.val }) }
+    }
+    if lookup(data, mut part.doc, part.root, "Names")? is .Some(names) {
+        if lookup(data, mut part.doc, names, "Dests")? is .Some(top) { gather_names(data, mut part.doc, top, mut part.dests)? }
+    }
+    part.dests.sort_by { a, b => std.bytes.cmp(a.name.view_of(), b.name.view_of()) }
+    if lookup(data, mut part.doc, part.root, "AcroForm")? is .Some(form) {
+        if lookup(data, mut part.doc, form, "Fields")? is .Some(list) {
+            for f in elements(part.doc, list) {
+                if pdf.arena_get(part.doc.arena, f) is .Ref { num, .. } { part.fields.push(num) }
+            }
+        }
+    }
+}
+
+priv fn annotations(data: [u8], mut doc: pdf.Doc, page: pdf.ObjId) -> Vec<pdf.ObjId> fails { pdf.Error } {
+    let .Some(list) = lookup(data, mut doc, page, "Annots")? else { return [] }
+    elements(doc, list)
+}
+
+/// Walks a name tree. `limit` stops trees that loop back on themselves.
+priv fn gather_names(data: [u8], mut doc: pdf.Doc, top: pdf.ObjId, mut out: Vec<NamedDest>) fails { pdf.Error } {
+    let todo: Vec<pdf.ObjId> = [top]
+    let limit: u64 = 100_000
+    while (try todo.pop()).ok() is .Some(node) {
+        if limit == 0 { fail .LimitExceeded { what: "link targets" } }
+        limit -= 1
+        if lookup(data, mut doc, node, "Names")? is .Some(list) {
+            let items = elements(doc, list)
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                let key = pdf.resolve_obj(data, mut doc, items[i])?
+                if text_bytes(data, doc, key) is .Some(name) { out.push(NamedDest { name, dest: items[i + 1] }) }
+                i += 2
+            }
+        }
+        if lookup(data, mut doc, node, "Kids")? is .Some(kids) {
+            for k in elements(doc, kids) { todo.push(pdf.resolve_obj(data, mut doc, k)?) }
+        }
+    }
+}
+
+/// Turns any kind of link target into its explicit array, looking names up.
+priv fn explicit_dest(mut part: Part, raw: pdf.ObjId) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let data = part.data.view_of()
+    let id = pdf.resolve_obj(data, mut part.doc, raw)?
+    if text_bytes(data, part.doc, id) is .Some(name) {
+        let lo: u64 = 0
+        let hi = part.dests.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if std.bytes.cmp(part.dests[mid].name.view_of(), name.view_of()) is .Less { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= part.dests.len() || !std.bytes.eq(part.dests[lo].name.view_of(), name.view_of()) { return .None }
+        id = pdf.resolve_obj(data, mut part.doc, part.dests[lo].dest)?
+    }
+    if pdf.arena_get(part.doc.arena, id) is .Dict { .. } {
+        let .Some(inner) = lookup(data, mut part.doc, id, "D")? else { return .None }
+        id = inner
+    }
+    if pdf.arena_get(part.doc.arena, id) is .Array { .. } { .Some(id) } else { .None }
+}
+
+/// The page an explicit target points at.
+priv fn dest_page(part: Part, dest: pdf.ObjId) -> Option<u64> {
+    let items = elements(part.doc, dest)
+    if items.is_empty() { return .None }
+    match pdf.arena_get(part.doc.arena, items[0]) {
+        .Ref { num, .. } => {
+            let n = num.to_u64()
+            if n < part.page_of.len() && part.page_of[n] != 0 { .Some(part.page_of[n].to_u64() - 1) } else { .None }
+        },
+        // Some writers put a page index here even within one file.
+        .Int(v) => if v >= 0 && v.to_u64() < part.pages.len() { .Some(v.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// What a link or bookmark leads to.
+@derive(Copy)
+priv enum Target {
+    /// Not a jump inside this file: a web address, or nothing at all.
+    Elsewhere,
+    /// An explicit target on a page that is in the result.
+    Kept { dest: pdf.ObjId, page: u64 },
+    Gone,
+}
+
+priv fn find_target(mut part: Part, id: pdf.ObjId) -> Target fails { pdf.Error } {
+    let data = part.data.view_of()
+    let raw = lookup(data, mut part.doc, id, "Dest")?
+    if raw is .None && lookup(data, mut part.doc, id, "A")? is .Some(action) {
+        if !has_name(data, mut part.doc, action, "S", "GoTo")? { return .Elsewhere }
+        raw = lookup(data, mut part.doc, action, "D")?
+    }
+    let .Some(some) = raw else { return .Elsewhere }
+    let .Some(dest) = explicit_dest(mut part, some)? else { return .Gone }
+    let .Some(page) = dest_page(part, dest) else { return .Gone }
+    if part.used[page] { .Kept { dest, page } } else { .Gone }
+}
+
+/// Writes an explicit target, pointing at the copied page.
+priv fn push_dest(mut part: Part, dest: pdf.ObjId, page: u64, mut sink: Sink, mut out: std.bytes.Bytes) fails { pdf.Error } {
+    out.push_str("/Dest[${part.page_num[page]} 0 R")
+    let items = elements(part.doc, dest)
+    for i in 1..items.len() {
+        copy_value(part.data.view_of(), mut part.doc, items[i], mut part.copier, mut sink, mut out)?
+    }
+    out.push_str("]")
+}
+
+priv fn copy_page(
+    mut part: Part, pick: Pick, num: u32, parent: u32, first: bool, mut sink: Sink, mut report: AssembleReport,
+) fails { pdf.Error } {
+    let data = part.data.view_of()
+    let info = part.pages[pick.page]
+    let page = pdf.get_obj(data, mut part.doc, info.obj_num)?
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Page/Parent $parent 0 R")
+    let skip: [str; 11] = ["Type", "Parent", "MediaBox", "CropBox", "Resources", "Rotate", "Annots", "B", "StructParents", "Tabs", "PieceInfo"]
+    copy_entries(data, mut part.doc, page, skip, mut part.copier, mut sink, mut body)?
+    let inherited = [("MediaBox", info.inh_mediabox), ("CropBox", info.inh_cropbox), ("Resources", info.inh_resources)]
+    for (key, val) in inherited {
+        if val is .Some(id) {
+            body.push_str("/$key ")
+            copy_value(data, mut part.doc, id, mut part.copier, mut sink, mut body)?
+        } else if key == "MediaBox" {
+            body.push_str("/MediaBox[0 0 612 792]")
+        }
+    }
+    let turn = (((info.inh_rotate ?? 0) + pick.rotate) % 360 + 360) % 360
+    if turn != 0 { body.push_str("/Rotate $turn") }
+
+    // Annotations belong to one page, so a second copy of the page needs its own.
+    let kept: Vec<(pdf.ObjId, u32, Target)> = []
+    let before: Vec<(u32, u32)> = []
+    let own = info.obj_num
+    before.push((own, part.copier.place(own)))
+    part.copier.set_place(own, num)
+    for raw in annotations(data, mut part.doc, page)? {
+        let id = pdf.resolve_obj(data, mut part.doc, raw)?
+        if !(pdf.arena_get(part.doc.arena, id) is .Dict { .. }) { continue }
+        let target: Target = .Elsewhere
+        if has_name(data, mut part.doc, id, "Subtype", "Link")? {
+            target = find_target(mut part, id)?
+            if target is .Gone {
+                report.links_dropped += 1
+                if pdf.arena_get(part.doc.arena, raw) is .Ref { num: old, .. } && first { part.copier.set_place(old, DROPPED) }
+                continue
+            }
+            report.links_kept += 1
+        }
+        // A repeated field keeps only its look, so one without a look has nothing to keep.
+        if !first && has_name(data, mut part.doc, id, "Subtype", "Widget")? && lookup(data, mut part.doc, id, "AP")? is .None {
+            report.fields_flattened += 1
+            continue
+        }
+        let new = sink.reserve()
+        if pdf.arena_get(part.doc.arena, raw) is .Ref { num: old, .. } {
+            before.push((old, part.copier.place(old)))
+            part.copier.set_place(old, new)
+        }
+        kept.push((id, new, target))
+    }
+    if !kept.is_empty() {
+        body.push_str("/Annots[")
+        for (_, new, _) in kept { body.push_str("$new 0 R ") }
+        body.push_str("]")
+    }
+    body.push_str(">>")
+    sink.put(num, body.view_of())
+    for (id, new, target) in kept {
+        if !first && has_name(data, mut part.doc, id, "Subtype", "Widget")? {
+            report.fields_flattened += 1
+            copy_flat_field(mut part, id, new, num, mut sink)?
+        } else {
+            copy_annotation(mut part, id, new, target, mut sink)?
+        }
+    }
+    if !first {
+        for (old, was) in before { part.copier.set_place(old, was) }
+    }
+}
+
+/// A form field on a repeated page: it looks the same but cannot be filled in, because a second
+/// copy under the same name would fight with the first.
+priv fn copy_flat_field(mut part: Part, id: pdf.ObjId, new: u32, page: u32, mut sink: Sink) fails { pdf.Error } {
+    let data = part.data.view_of()
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Annot/Subtype/Stamp/F 196/P $page 0 R")
+    for key in ["Rect", "AP", "AS"] {
+        if lookup_raw(data, part.doc, id, key) is .Some(v) {
+            body.push_str("/$key ")
+            copy_value(data, mut part.doc, v, mut part.copier, mut sink, mut body)?
+        }
+    }
+    body.push_str(">>")
+    sink.put(new, body.view_of())
+}
+
+priv fn copy_annotation(mut part: Part, id: pdf.ObjId, new: u32, target: Target, mut sink: Sink) fails { pdf.Error } {
+    let data = part.data.view_of()
+    let body = std.bytes.Bytes.new()
+    body.push_str("<<")
+    let skip: Vec<str> = ["StructParent"]
+    if target is .Kept { dest, page } {
+        skip.push("Dest")
+        skip.push("A")
+        push_dest(mut part, dest, page, mut sink, mut body)?
+    }
+    if part.wrapper != 0 && lookup_raw(data, part.doc, id, "Parent") is .None && lookup_raw(data, part.doc, id, "T") is .Some(_) {
+        body.push_str("/Parent ${part.wrapper} 0 R")
+    }
+    copy_entries(data, mut part.doc, id, skip.view_of(), mut part.copier, mut sink, mut body)?
+    body.push_str(">>")
+    sink.put(new, body.view_of())
+}
+
+/// Writes everything the copied pages turned out to need.
+priv fn drain(mut part: Part, mut sink: Sink) fails { pdf.Error } {
+    let data = part.data.view_of()
+    let at: u64 = 0
+    while at < part.copier.queue.len() {
+        let num = part.copier.queue[at]
+        at += 1
+        let new = part.copier.place(num)
+        let id = pdf.get_obj(data, mut part.doc, num)?
+        let body = std.bytes.Bytes.new()
+        if pdf.arena_get(part.doc.arena, id) is .Stream { data_start, data_len, .. } {
+            copy_entries(data, mut part.doc, id, ["Length", "StructParent", "StructParents"], mut part.copier, mut sink, mut body)?
+            sink.put_stream(new, body.view_of(), data[data_start..data_start + data_len])
+            continue
+        }
+        if pdf.arena_get(part.doc.arena, id) is .Dict { .. } {
+            body.push_str("<<")
+            if part.wrapper != 0 && part.fields.contains(num) { body.push_str("/Parent ${part.wrapper} 0 R") }
+            copy_entries(data, mut part.doc, id, ["StructParent"], mut part.copier, mut sink, mut body)?
+            body.push_str(">>")
+        } else {
+            copy_value(data, mut part.doc, id, mut part.copier, mut sink, mut body)?
+        }
+        sink.put(new, body.view_of())
+    }
+    part.copier.queue.clear()
+}
+
+priv fn write_bookmarks(
+    mut parts: Vec<Part>, group: bool, mut sink: Sink, mut root: std.bytes.Bytes, mut report: AssembleReport,
+) fails { pdf.Error } {
+    let top: Vec<Node> = []
+    for part in mut parts {
+        if !part.used.contains(true) { continue }
+        let nodes = part_bookmarks(mut part, mut sink, mut report)?
+        if !group {
+            top = move nodes
+            continue
+        }
+        let first: u32 = 0
+        for n in part.page_num { if first == 0 || (n != 0 && n < first) { first = n } }
+        let body = std.bytes.Bytes.new()
+        body.push_str("/Title")
+        push_string(mut body, encode_text(part.name).view_of())
+        body.push_str("/Dest[$first 0 R/XYZ null null null]")
+        top.push(Node { body: std.bytes.Bytes.into_vec(move body), open: false, kids: move nodes })
+    }
+    if top.is_empty() { return }
+    let num = sink.reserve()
+    let (head, tail, shown) = write_nodes(top.view_of(), num, mut sink)
+    sink.put(num, std.bytes.of_str("<</Type/Outlines/First $head 0 R/Last $tail 0 R/Count $shown>>").view_of())
+    root.push_str("/Outlines $num 0 R/PageMode/UseOutlines")
+}
+
+priv fn part_bookmarks(mut part: Part, mut sink: Sink, mut report: AssembleReport) -> Vec<Node> fails { pdf.Error } {
+    let .Some(outline) = lookup(part.data.view_of(), mut part.doc, part.root, "Outlines")? else { return [] }
+    let budget: u64 = MAX_BOOKMARKS
+    read_bookmarks(mut part, outline, mut sink, mut report, mut budget, 0)?
+}
+
+/// Reads one level of bookmarks. A heading whose page is gone stays while something below it does.
+priv fn read_bookmarks(
+    mut part: Part, parent: pdf.ObjId, mut sink: Sink, mut report: AssembleReport, mut budget: u64, depth: u64,
+) -> Vec<Node> fails { pdf.Error } {
+    let out: Vec<Node> = []
+    if depth > pdf.MAX_DEPTH { return out }
+    let data = part.data.view_of()
+    let next = lookup(data, mut part.doc, parent, "First")?
+    while next is .Some(id) {
+        if budget == 0 { fail .LimitExceeded { what: "bookmarks" } }
+        budget -= 1
+        let kids = read_bookmarks(mut part, id, mut sink, mut report, mut budget, depth + 1)?
+        let target = find_target(mut part, id)?
+        if target is .Gone && kids.is_empty() {
+            report.bookmarks_dropped += 1
+        } else {
+            report.bookmarks_kept += 1
+            let body = std.bytes.Bytes.new()
+            let skip: Vec<str> = ["Parent", "Prev", "Next", "First", "Last", "Count", "SE"]
+            if !(target is .Elsewhere) { skip.push("Dest"); skip.push("A") }
+            if target is .Kept { dest, page } { push_dest(mut part, dest, page, mut sink, mut body)? }
+            copy_entries(data, mut part.doc, id, skip.view_of(), mut part.copier, mut sink, mut body)?
+            let open = (lookup_int(data, mut part.doc, id, "Count")? ?? 0) > 0
+            out.push(Node { body: std.bytes.Bytes.into_vec(move body), open, kids: move kids })
+        }
+        next = lookup(data, mut part.doc, id, "Next")?
+    }
+    out
+}
+
+/// Writes a level and everything below it. Gives the first and last numbers, and how many show.
+priv fn write_nodes(nodes: [Node], parent: u32, mut sink: Sink) -> (u32, u32, u64) {
+    let nums: Vec<u32> = [sink.reserve() for _ in 0..nodes.len()]
+    let shown: u64 = nodes.len()
+    for i in 0..nodes.len() {
+        let body = std.bytes.Bytes.new()
+        body.push_str("<</Parent $parent 0 R")
+        if i > 0 { body.push_str("/Prev ${nums[i - 1]} 0 R") }
+        if i + 1 < nums.len() { body.push_str("/Next ${nums[i + 1]} 0 R") }
+        if !nodes[i].kids.is_empty() {
+            let (head, tail, below) = write_nodes(nodes[i].kids.view_of(), nums[i], mut sink)
+            body.push_str("/First $head 0 R/Last $tail 0 R/Count ${if nodes[i].open { "" } else { "-" }}$below")
+            if nodes[i].open { shown += below }
+        }
+        body.push_bytes(nodes[i].body.view_of())
+        body.push_str(">>")
+        sink.put(nums[i], body.view_of())
+    }
+    (nums[0], nums[nums.len() - 1], shown)
+}
+
+/// Whether any part of a form field ended up on a copied page.
+priv fn field_kept(mut part: Part, num: u32, depth: u64) -> bool fails { pdf.Error } {
+    if depth > pdf.MAX_DEPTH { return false }
+    if part.copier.kept(num) { return true }
+    if part.copier.place(num) == DROPPED { return false }
+    let data = part.data.view_of()
+    let id = pdf.get_obj(data, mut part.doc, num)?
+    let .Some(kids) = lookup(data, mut part.doc, id, "Kids")? else { return false }
+    for k in elements(part.doc, kids) {
+        if pdf.arena_get(part.doc.arena, k) is .Ref { num: kid, .. } && field_kept(mut part, kid, depth + 1)? { return true }
+    }
+    false
+}
+
+priv fn write_forms(
+    mut parts: Vec<Part>, forms: u64, mut sink: Sink, mut root: std.bytes.Bytes, mut report: AssembleReport,
+) fails { pdf.Error } {
+    if forms == 0 { return }
+    let fields = std.bytes.Bytes.new()
+    let extras = std.bytes.Bytes.new()
+    let index: u64 = 0
+    for part in mut parts {
+        index += 1
+        if part.used.contains(true) && !part.fields.is_empty() {
+            part_form(mut part, index, mut sink, mut fields, mut extras, mut report)?
+        }
+    }
+    if fields.is_empty() { return }
+    root.push_str("/AcroForm<</Fields[")
+    root.push_bytes(fields.view_of())
+    root.push_str("]")
+    root.push_bytes(extras.view_of())
+    root.push_str(">>")
+}
+
+priv fn part_form(
+    mut part: Part, index: u64, mut sink: Sink, mut fields: std.bytes.Bytes, mut extras: std.bytes.Bytes,
+    mut report: AssembleReport,
+) fails { pdf.Error } {
+    let own = std.bytes.Bytes.new()
+    for num in part.fields.clone() {
+        if field_kept(mut part, num, 0)? { own.push_str("${part.copier.number(mut sink, num)} 0 R ") }
+    }
+    let data = part.data.view_of()
+    let form = lookup(data, mut part.doc, part.root, "AcroForm")?
+    if form is .Some(f) && lookup(data, mut part.doc, f, "XFA")? is .Some(_) {
+        report.notes.push("${part.name}: its XFA form script was left out; the ordinary form fields were kept.")
+    }
+    if part.wrapper != 0 {
+        let body = std.bytes.Bytes.new()
+        body.push_str("<</T(file$index)/Kids[")
+        body.push_bytes(own.view_of())
+        body.push_str("]>>")
+        sink.put(part.wrapper, body.view_of())
+    }
+    if own.is_empty() { return }
+    // The first form sets the shared fonts and defaults; each field also draws from its own resources.
+    if fields.is_empty() && form is .Some(f) {
+        copy_entries(data, mut part.doc, f, ["Fields", "XFA", "SigFlags", "CO"], mut part.copier, mut sink, mut extras)?
+    }
+    if part.wrapper != 0 { fields.push_str("${part.wrapper} 0 R ") } else { fields.push_bytes(own.view_of()) }
+}
+
+/// Joins the layers of every source, keeping which are shown and hidden.
+priv fn write_layers(mut parts: Vec<Part>, mut sink: Sink, mut root: std.bytes.Bytes) fails { pdf.Error } {
+    let groups = std.bytes.Bytes.new()
+    let lists: Vec<(str, std.bytes.Bytes)> = []
+    for key in ["Order", "ON", "OFF", "AS", "RBGroups", "Locked"] { lists.push((key.clone(), std.bytes.Bytes.new())) }
+    for part in mut parts {
+        if part.used.contains(true) { part_layers(mut part, mut sink, mut groups, mut lists)? }
+    }
+    if groups.is_empty() { return }
+    root.push_str("/OCProperties<</OCGs[")
+    root.push_bytes(groups.view_of())
+    root.push_str("]/D<<")
+    for i in 0..lists.len() {
+        if lists[i].1.is_empty() { continue }
+        root.push_str("/${lists[i].0}[")
+        root.push_bytes(lists[i].1.view_of())
+        root.push_str("]")
+    }
+    root.push_str(">>>>")
+}
+
+priv fn part_layers(
+    mut part: Part, mut sink: Sink, mut groups: std.bytes.Bytes, mut lists: Vec<(str, std.bytes.Bytes)>,
+) fails { pdf.Error } {
+    let data = part.data.view_of()
+    let .Some(props) = lookup(data, mut part.doc, part.root, "OCProperties")? else { return }
+    let .Some(all) = lookup(data, mut part.doc, props, "OCGs")? else { return }
+    for g in elements(part.doc, all) { copy_value(data, mut part.doc, g, mut part.copier, mut sink, mut groups)? }
+    let .Some(config) = lookup(data, mut part.doc, props, "D")? else { return }
+    for i in 0..lists.len() {
+        let .Some(list) = lookup(data, mut part.doc, config, lists[i].0)? else { continue }
+        for v in elements(part.doc, list) { copy_value(data, mut part.doc, v, mut part.copier, mut sink, mut lists[i].1)? }
+    }
+    if has_name(data, mut part.doc, config, "BaseState", "OFF")? {
+        let on: Vec<u32> = []
+        if lookup(data, mut part.doc, config, "ON")? is .Some(list) {
+            for v in elements(part.doc, list) { if pdf.arena_get(part.doc.arena, v) is .Ref { num, .. } { on.push(num) } }
+        }
+        for g in elements(part.doc, all) {
+            if pdf.arena_get(part.doc.arena, g) is .Ref { num, .. } && !on.contains(num) {
+                copy_value(data, mut part.doc, g, mut part.copier, mut sink, mut lists[2].1)?
+            }
+        }
+    }
+}
+
+/// Document-wide settings that still make sense, and a note for each one that does not.
+priv fn write_catalog_extras(
+    mut parts: Vec<Part>, used_parts: u64, mut sink: Sink, mut root: std.bytes.Bytes, mut report: AssembleReport,
+) fails { pdf.Error } {
+    let first = true
+    for part in mut parts {
+        if !part.used.contains(true) { continue }
+        part_extras(mut part, first, used_parts == 1, mut sink, mut root, mut report)?
+        first = false
+    }
+    if used_parts > 1 { report.notes.push("The title, author and other properties of the original files were left out of the merged file.") }
+}
+
+priv fn part_extras(
+    mut part: Part, first: bool, single: bool, mut sink: Sink, mut root: std.bytes.Bytes, mut report: AssembleReport,
+) fails { pdf.Error } {
+    let data = part.data.view_of()
+    let keys: [str; 5] = ["Lang", "ViewerPreferences", "PageLayout", "OutputIntents", "Metadata"]
+    for i in 0..keys.len() {
+        if (i < 3 && !first) || (i >= 3 && !single) { continue }
+        let .Some(raw) = lookup_raw(data, part.doc, part.root, keys[i]) else { continue }
+        root.push_str("/${keys[i]}")
+        copy_value(data, mut part.doc, raw, mut part.copier, mut sink, mut root)?
+    }
+    if lookup(data, mut part.doc, part.root, "PageLabels")? is .Some(_) { report.notes.push("${part.name}: custom page numbers were left out, because the pages moved.") }
+    if lookup(data, mut part.doc, part.root, "StructTreeRoot")? is .Some(_) { report.notes.push("${part.name}: accessibility tags were left out.") }
+    if lookup(data, mut part.doc, part.root, "Names")? is .Some(names) {
+        if lookup(data, mut part.doc, names, "EmbeddedFiles")? is .Some(files) {
+            if single {
+                root.push_str("/Names<</EmbeddedFiles")
+                let raw = lookup_raw(data, part.doc, names, "EmbeddedFiles") ?? files
+                copy_value(data, mut part.doc, raw, mut part.copier, mut sink, mut root)?
+                root.push_str(">>")
+            } else {
+                report.notes.push("${part.name}: its attached files were left out.")
+            }
+        }
+    }
+    let sealed = false
+    for num in part.fields.clone() {
+        let f = pdf.get_obj(data, mut part.doc, num)?
+        if has_name(data, mut part.doc, f, "FT", "Sig")? && lookup(data, mut part.doc, f, "V")? is .Some(_) { sealed = true }
+    }
+    if sealed { report.notes.push("${part.name}: it was digitally signed, and that signature is not valid for the new file.") }
+}

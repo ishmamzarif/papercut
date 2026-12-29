@@ -1,0 +1,151 @@
+@import '@fontsource/ibm-plex-mono/latin-400.css';
+@import '@fontsource/ibm-plex-mono/latin-ext-400.css';
+@import '@fontsource/ibm-plex-mono/latin-500.css';
+@import '@fontsource/ibm-plex-mono/latin-600.css';
+@import '@fontsource/ibm-plex-mono/latin-400-italic.css';
+@import '@fontsource/anton/latin-400.css';
+
+:root {
+  --ground: #0a0a0a;
+  --raise: #121110;
+  --press: #1c1a18;
+  --line: #2b2826;
+  --line-strong: #4a4540;
+  --text: #e3e1dd;
+  --soft: #aca8a0;
+  --faint: #88847b;
+  --red: #e5342b;
+  --red-text: #f2594f;
+  --on-red: #0a0a0a;
+  --desk: #181716;
+  --shadow: 0 12px 40px rgb(0 0 0 / 0.6);
+  --mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
+  --display: Anton, Impact, 'Arial Narrow', sans-serif;
+  color-scheme: dark;
+}
+:root[data-theme='light'] {
+  --ground: #f4f1ea;
+  --raise: #fbf9f4;
+  --press: #e8e3d8;
+  --line: #d5cfc2;
+  --line-strong: #a19a8a;
+  --text: #1a1816;
+  --soft: #524d45;
+  --faint: #6c665b;
+  --red: #c4241c;
+  --red-text: #b41e17;
+  --on-red: #fdfbf7;
+  --desk: #dcd7cb;
+  --shadow: 0 12px 40px rgb(60 50 30 / 0.22);
+  color-scheme: light;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+  font: 400 14px/1.6 var(--mono);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+button:disabled { cursor: not-allowed; }
+code, pre { font: inherit; }
+a { color: inherit; text-underline-offset: 4px; text-decoration-thickness: 1px; }
+a:hover { color: var(--red-text); }
+:focus-visible { outline: 2px solid var(--red-text); outline-offset: 2px; }
+::selection { background: var(--red); color: var(--on-red); }
+svg.lucide { flex: none; }
+.hidden-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Type */
+.title { font: 400 clamp(38px, 6vw, 68px)/0.98 var(--display); text-transform: uppercase; letter-spacing: 0.005em; text-wrap: balance; }
+.heading { font-size: 16px; font-weight: 600; line-height: 1.4; }
+.lead { color: var(--soft); max-width: 62ch; text-wrap: pretty; }
+.help { color: var(--faint); font-size: 13px; max-width: 68ch; text-wrap: pretty; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* The ink stamp: one per state worth noticing. */
+.stamp {
+  display: inline-block; padding: 1px 7px; border: 1.5px solid currentColor; color: var(--red-text);
+  font-size: 12px; font-weight: 600; line-height: 1.5; text-transform: uppercase; letter-spacing: 0.06em; transform: rotate(-1.5deg); white-space: nowrap;
+}
+.stamp.quiet { color: var(--soft); transform: none; }
+.stamp.big { font-size: 20px; padding: 4px 14px; border-width: 2.5px; }
+
+/* Controls */
+.button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 9px; min-height: 38px; padding: 7px 15px;
+  border: 1px solid var(--line-strong); color: var(--text); font-weight: 500; text-decoration: none; white-space: nowrap; transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.button:hover:not(:disabled) { background: var(--press); border-color: var(--soft); color: var(--text); }
+.button:active:not(:disabled) { transform: translateY(1px); }
+.button:disabled { color: var(--faint); border-color: var(--line); }
+.button.primary { background: var(--red); border-color: var(--red); color: var(--on-red); font-weight: 600; }
+.button.primary:hover:not(:disabled) { background: var(--red-text); border-color: var(--red-text); color: var(--on-red); }
+.button.primary:disabled { background: var(--press); border-color: var(--line); color: var(--faint); }
+.button.small { min-height: 30px; padding: 3px 10px; font-size: 13px; }
+.icon-button { display: inline-grid; place-items: center; min-width: 34px; height: 34px; padding: 0 7px; color: var(--soft); transition: background 0.12s, color 0.12s; }
+.icon-button:hover:not(:disabled) { background: var(--press); color: var(--text); }
+.icon-button:disabled { color: var(--line-strong); }
+.icon-button[aria-pressed='true'] { color: var(--on-red); background: var(--red); }
+.icon-button[aria-expanded='true'] { color: var(--text); background: var(--press); box-shadow: inset 0 -2px 0 var(--red); }
+.text-button { color: var(--soft); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; }
+.text-button:hover { color: var(--red-text); }
+
+.field { display: grid; gap: 6px; }
+.field > label, .label { font-weight: 500; }
+.input {
+  width: 100%; min-height: 38px; padding: 7px 11px; background: var(--raise); border: 1px solid var(--line-strong); border-radius: 0;
+}
+.input::placeholder { color: var(--faint); }
+.input:focus { outline: none; border-color: var(--red-text); box-shadow: 0 0 0 1px var(--red-text); }
+textarea.input { resize: vertical; line-height: 1.5; }
+select.input { width: auto; }
+.check { display: flex; gap: 11px; align-items: flex-start; cursor: pointer; }
+.check input { appearance: none; flex: none; width: 18px; height: 18px; margin: 2px 0 0; border: 1.5px solid var(--line-strong); background: var(--raise); display: grid; place-items: center; }
+.check input:checked { background: var(--red); border-color: var(--red); }
+.check input:checked::after { content: ''; width: 10px; height: 6px; border: solid var(--on-red); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+.check input[type='radio'] { border-radius: 50%; }
+.check input[type='radio']:checked::after { width: 6px; height: 6px; border: 0; border-radius: 50%; background: var(--on-red); transform: none; }
+.check:has(input:disabled) { color: var(--faint); cursor: not-allowed; }
+
+.tabs { display: flex; gap: 20px; border-bottom: 1px solid var(--line); }
+.tabs button, .tabs a { padding: 8px 0 9px; margin-bottom: -1px; border-bottom: 2px solid transparent; color: var(--soft); text-decoration: none; }
+.tabs button:hover, .tabs a:hover { color: var(--text); }
+.tabs [aria-selected='true'], .tabs [aria-current='page'] { color: var(--text); border-color: var(--red); }
+
+/* Progress is hatched, like a cut being shaded in. */
+.progress { height: 14px; border: 1px solid var(--line-strong); }
+.progress > div { height: 100%; background: repeating-linear-gradient(-55deg, var(--red) 0 4px, transparent 4px 8px); transition: width 0.15s linear; }
+
+.message { border-left: 3px solid var(--red); padding: 9px 14px; background: var(--raise); text-wrap: pretty; max-width: 76ch; }
+.message.calm { border-color: var(--line-strong); }
+
+dialog.sheet {
+  width: min(500px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); overflow: auto; padding: 26px; background: var(--raise); color: var(--text);
+  border: 1px solid var(--line-strong); box-shadow: var(--shadow);
+}
+dialog.sheet::backdrop { background: rgb(0 0 0 / 0.6); }
+.sheet-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 24px; }
+
+.toasts { position: fixed; right: 20px; bottom: 20px; z-index: 60; display: grid; gap: 8px; width: min(400px, calc(100vw - 40px)); }
+.toast { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; padding: 11px 14px; background: var(--text); color: var(--ground); box-shadow: var(--shadow); }
+.toast.bad { background: var(--red); color: var(--on-red); }
+.toast button { font-weight: 600; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+
+.menu { position: relative; }
+.menu-list { position: absolute; right: 0; top: calc(100% + 5px); z-index: 40; min-width: 250px; padding: 6px; background: var(--raise); border: 1px solid var(--line-strong); box-shadow: var(--shadow); }
+.menu-list button { display: flex; align-items: center; gap: 11px; width: 100%; padding: 8px 10px; text-align: left; }
+.menu-list button:hover:not(:disabled), .menu-list button:focus-visible { background: var(--press); }
+.menu-list button:disabled { color: var(--faint); }
+.menu-list hr { border: 0; border-top: 1px solid var(--line); margin: 6px 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}

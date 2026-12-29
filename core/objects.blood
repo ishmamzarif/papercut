@@ -1,0 +1,234 @@
+/// Reading helpers over the `pdf` package: resolved lookups, text strings, and the trailer.
+namespace papercut
+
+/// The value of `key` in a dictionary or stream, with references followed. Null counts as absent.
+pub fn lookup(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Some(raw) = lookup_raw(data, doc, dict, key) else { return .None }
+    let id = pdf.resolve_obj(data, mut doc, raw)?
+    if pdf.arena_get(doc.arena, id) is .Null { return .None }
+    .Some(id)
+}
+
+/// The value of `key` as written, so a reference stays a reference.
+pub fn lookup_raw(data: [u8], doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<pdf.ObjId> {
+    pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, std.bytes.of_str(key).view_of())
+}
+
+pub fn is_name(data: [u8], doc: pdf.Doc, id: pdf.ObjId, name: str) -> bool {
+    pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), id, std.bytes.of_str(name).view_of())
+}
+
+/// Whether `dict` has `key` set to the name `name`.
+pub fn has_name(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str, name: str) -> bool fails { pdf.Error } {
+    let .Some(id) = lookup(data, mut doc, dict, key)? else { return false }
+    is_name(data, doc, id, name)
+}
+
+pub fn lookup_int(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, key: str) -> Option<i64> fails { pdf.Error } {
+    let .Some(id) = lookup(data, mut doc, dict, key)? else { return .None }
+    match pdf.arena_get(doc.arena, id) {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// The elements of an array, or nothing when `id` is not one.
+pub fn elements(doc: pdf.Doc, id: pdf.ObjId) -> Vec<pdf.ObjId> {
+    let out: Vec<pdf.ObjId> = []
+    if pdf.arena_get(doc.arena, id) is .Array { start, len } {
+        let items = doc.arena.items()
+        for i in 0..len.to_u64() { out.push(items[start.to_u64() + i]) }
+    }
+    out
+}
+
+/// The entries of a dictionary or of a stream's dictionary.
+pub fn entries(doc: pdf.Doc, id: pdf.ObjId) -> Vec<pdf.DictEntry> {
+    let out: Vec<pdf.DictEntry> = []
+    let dict = match pdf.arena_get(doc.arena, id) {
+        .Stream { dict, .. } => dict,
+        _ => id,
+    }
+    if pdf.arena_get(doc.arena, dict) is .Dict { start, len } {
+        let all = doc.arena.entries()
+        for i in 0..len.to_u64() { out.push(all[start.to_u64() + i]) }
+    }
+    out
+}
+
+/// The bytes a name or string holds, already unescaped by the parser.
+pub fn span_bytes(data: [u8], doc: pdf.Doc, span: pdf.ByteSpan) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(span.len)
+    pdf.push_span(mut out, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The bytes of a name or string object; anything else has none.
+pub fn text_bytes(data: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Option<Vec<u8>> {
+    match pdf.arena_get(doc.arena, id) {
+        .Str(span) | .Name(span) => .Some(span_bytes(data, doc, span)),
+        _ => .None,
+    }
+}
+
+/// A key as text, for reports.
+pub fn key_text(data: [u8], doc: pdf.Doc, span: pdf.ByteSpan) -> str {
+    decode_text(span_bytes(data, doc, span).view_of())
+}
+
+/// PDFDocEncoding above ASCII differs from Latin-1 only in 0x80..0xA0.
+priv const DOC_ENCODING: [u32; 33] = [
+    0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044, 0x2039, 0x203A, 0x2212,
+    0x2030, 0x201E, 0x201C, 0x201D, 0x2018, 0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x0141,
+    0x0152, 0x0160, 0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD, 0x20AC,
+]
+
+/// Decodes a PDF text string: UTF-16 with a byte order mark, UTF-8 with one, or PDFDocEncoding.
+pub fn decode_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let i: u64 = 2
+        while i + 1 < raw.len() {
+            let unit = std.bytes.load_u16_be(raw, i).to_u32()
+            i += 2
+            if unit >= 0xD800 && unit < 0xDC00 && i + 1 < raw.len() {
+                let low = std.bytes.load_u16_be(raw, i).to_u32()
+                if low >= 0xDC00 && low < 0xE000 {
+                    i += 2
+                    out.push_scalar(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))
+                    continue
+                }
+            }
+            out.push_scalar(if unit >= 0xD800 && unit < 0xE000 { 0xFFFD } else { unit })
+        }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        out.push_bytes(raw[3..raw.len()])
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    for b in raw {
+        if b >= 0x80 && b <= 0xA0 { out.push_scalar(DOC_ENCODING[(b - 0x80).to_u64()]) } else { out.push_scalar(b.to_u32()) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Encodes text for a PDF: plain when it is ASCII, otherwise UTF-16 with a byte order mark.
+pub fn encode_text(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    if std.bytes.is_ascii(raw.view_of()) { return raw }
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2 + 2)
+    out.push_byte(0xFE)
+    out.push_byte(0xFF)
+    for c in text.chars() {
+        if c >= 0x10000 {
+            let v = c - 0x10000
+            out.push_u16_be((0xD800 + (v >> 10)).to_u16())
+            out.push_u16_be((0xDC00 + (v & 0x3FF)).to_u16())
+        } else {
+            out.push_u16_be(c.to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Where the newest cross-reference section starts, and its trailer dictionary.
+@derive(Copy)
+pub struct Trailer {
+    pub at: u64
+    pub is_table: bool
+    pub dict: pdf.ObjId
+}
+
+/// Finds the newest trailer, which the `pdf` package reads but does not expose.
+pub fn find_trailer(data: [u8], mut doc: pdf.Doc) -> Option<Trailer> {
+    let .Some(mark) = std.bytes.rfind(data, "startxref") else { return .None }
+    let at: u64 = mark + 9
+    while at < data.len() && std.bytes.is_space(data[at]) { at += 1 }
+    let start = std.bytes.parse_u64(data, 10, mut at) catch { _ => return .None }
+    if start >= data.len() { return .None }
+    let is_table = std.bytes.starts_with(data[start..data.len()], "xref")
+    let word: [u8] = if is_table { "trailer" } else { "obj" }
+    let found = std.bytes.find(data, start, data.len(), word)
+    if found >= data.len() { return .None }
+    let lex = pdf.Lexer.new(found + word.len(), data.len())
+    let dict = pdf.parse_value(data, "", .Main, mut lex, mut doc.arena, 0) catch { _ => return .None }
+    if !(pdf.arena_get(doc.arena, dict) is .Dict { .. }) { return .None }
+    .Some(Trailer { at: start, is_table, dict })
+}
+
+@derive(Copy, Eq, Ord)
+pub struct Header {
+    pub num: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// Every `N G obj` in the file, skipping over stream contents.
+pub fn scan_headers(data: [u8]) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let at: u64 = 0
+    let n = data.len()
+    while at < n {
+        let hit = std.bytes.find(data, at, n, " obj")
+        if hit >= n { break }
+        at = hit + 4
+        if at < n && data[at] >= 'a' && data[at] <= 'z' { continue }
+        // Walk back over the generation, one gap and the number.
+        let g = digits_before(data, hit)
+        if g == hit || g == 0 || !std.bytes.is_space(data[g - 1]) { continue }
+        let gap = g - 1
+        while gap > 0 && std.bytes.is_space(data[gap - 1]) { gap -= 1 }
+        let start = digits_before(data, gap)
+        if start == gap || gap - start > 10 { continue }
+        let p = start
+        let num = std.bytes.parse_u64(data, 10, mut p) catch { _ => continue }
+        let done = std.bytes.find(data, at, n, "endobj")
+        let stream = std.bytes.find(data, at, done, "stream")
+        let end = done
+        if stream < done {
+            let tail = std.bytes.find(data, stream + 6, n, "endstream")
+            end = std.bytes.find(data, tail, n, "endobj")
+        }
+        end = std.num.min<u64>(end + 6, n)
+        out.push(Header { num, start, end })
+        at = end
+    }
+    out
+}
+
+/// One past the highest object number in use. The count a file declares can be too low, and
+/// trusting it would lose the objects above it or hand their numbers out twice.
+pub fn object_limit(data: [u8], mut doc: pdf.Doc) -> u64 {
+    let declared = std.num.min<u64>(doc.declared_size, pdf.MAX_XREF_SIZE)
+    let limit = declared
+    for h in scan_headers(data) {
+        if h.num >= limit && h.num < pdf.MAX_XREF_SIZE && is_present(data, mut doc, h.num) { limit = h.num + 1 }
+    }
+    // Objects packed into streams have no header of their own; the index says which numbers they use.
+    let at: u64 = 0
+    while at < data.len() {
+        let hit = std.bytes.find(data, at, data.len(), "/Index")
+        if hit >= data.len() { break }
+        at = hit + 6
+        let lex = pdf.Lexer.new(at, data.len())
+        let list = pdf.parse_value(data, "", .Main, mut lex, mut doc.arena, 0) catch { _ => continue }
+        let parts = elements(doc, list)
+        let i: u64 = 0
+        while i + 1 < parts.len() {
+            if pdf.arena_get(doc.arena, parts[i]) is .Int(first) && pdf.arena_get(doc.arena, parts[i + 1]) is .Int(count) && first >= 0 && count > 0 {
+                let top = std.num.min<u64>(std.u64.saturating_add(first.to_u64(), count.to_u64()), pdf.MAX_XREF_SIZE)
+                while top > limit && !is_present(data, mut doc, top - 1) { top -= 1 }
+                limit = std.num.max<u64>(limit, top)
+            }
+            i += 2
+        }
+    }
+    limit
+}
+
+/// Whether the file's index leads to something under this number, readable or not.
+priv fn is_present(data: [u8], mut doc: pdf.Doc, num: u64) -> bool {
+    let id = pdf.get_obj(data, mut doc, num.to_u32()) catch { _ => return true }
+    !(pdf.arena_get(doc.arena, id) is .Null)
+}

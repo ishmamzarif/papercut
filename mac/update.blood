@@ -1,0 +1,556 @@
+/// What each message does. Pure: anything that needs the machine is queued on `todo`.
+namespace papercut_mac
+
+pub const SIDE_W: f32 = 216.0
+pub const RAIL_W: f32 = 54.0
+pub const BAR_H: f32 = 48.0
+pub const TOOLS_H: f32 = 46.0
+pub const PANEL_W: f32 = 340.0
+pub const THUMBS_W: f32 = 190.0
+pub const THUMB_ROW: f32 = 176.0
+pub const TILE_W: f32 = 132.0
+pub const TILE_H: f32 = 196.0
+pub const PAGE_GAP: f32 = 14.0
+/// How tall the board's own scrolling area is.
+pub const BOARD_H: f32 = 430.0
+priv const MIN_ZOOM: f64 = 0.4
+priv const MAX_ZOOM: f64 = 4.0
+
+pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    if !(msg is .Menu(_)) && !(msg is .Arrived) && !(msg is .Resized { .. }) { s.menu = "" }
+    match move msg {
+        .Go(route) => s.go(route)
+        .Notice(text) => s.notice = move text
+        .Resized { w, h, scale } => {
+            s.w = w; s.h = h; s.scale = scale
+            s.r.relayout(s.w, s.h)
+            s.board.relayout(s.w)
+        }
+        .Arrived => {}
+        .ChooseFiles => s.todo.push(.ChooseFiles)
+        .Drive(text) => { s.drive = move text; s.copied = false }
+        .OpenDirect => if papercut.drive.parse(s.drive) is .File(id) { s.todo.push(.Url(papercut.drive.direct_url(id))) }
+        .CopyDirect => if papercut.drive.parse(s.drive) is .File(id) { s.todo.push(.Copy(papercut.drive.direct_url(id))); s.copied = true }
+        .OpenFolder(id) => s.todo.push(.Url(papercut.drive.folder_url(id)))
+        .OpenUrl(url) => s.todo.push(.Url(move url))
+        .Open(id) => s.todo.push(.Open { id: move id, note: "" })
+        .OpenAt { id, note, .. } => s.todo.push(.Open { id: move id, note: move note })
+        .Menu(id) => s.menu = if s.menu == id { "" } else { move id }
+        .SaveCopy(id) => s.todo.push(.SaveCopy(move id))
+        .Reveal(id) => s.todo.push(.Reveal(move id))
+        .UseIn { id, route } => {
+            s.go(route)
+            if route == .Compress { s.todo.push(.Look(move id)) } else { s.todo.push(.AddSource(move id)) }
+        }
+        .Ask(q) => s.question = .Some(move q)
+        .Answer(yes) => s.answer(yes)
+        .Search(text) => s.search = move text
+        .Shelf(kind) => s.shelf = move kind
+        .Theme(name) => { s.settings.theme = move name; s.todo.push(.SaveSettings) }
+        .Depth(n) => { s.settings.note_depth = n; s.todo.push(.SaveSettings) }
+        .Author(text) => { s.settings.author = move text; s.todo.push(.SaveSettings) }
+        .Dim(on) => { s.settings.dim_pages = on; s.r.touch_all(); s.todo.push(.SaveSettings) }
+        .HighlightColor(hex) => { s.settings.highlight_color = move hex; s.todo.push(.SaveSettings) }
+        .ShowFolder => s.todo.push(.ShowFolder)
+        .Password(text) => s.r.password = move text
+        .Unlock => s.todo.push(.Unlock)
+        .Escape => s.escape()
+        .Undo => s.undo(true)
+        .Redo => s.undo(false)
+        other => if s.route == .Reader { s.read(move other, mut c) } else if s.route == .Compress { s.compress(move other) } else { s.arrange(move other) }
+    }
+}
+
+pub fn State.go(mut s: State, route: Route) {
+    if s.route == .Reader && route != .Reader { s.todo.push(.CloseReader) }
+    if route == .Annotations { s.todo.push(.LoadEverything) }
+    s.route = route
+    s.notice = ""
+    s.search = ""
+    s.board.relayout(s.w)
+}
+
+priv fn State.answer(mut s: State, yes: bool) {
+    let q = std.mem.replace(mut s.question, .None)
+    if !yes { return }
+    match move q {
+        .Some(.RemoveDocument(id)) => s.todo.push(.Remove(move id))
+        .Some(.RemoveEverything) => s.todo.push(.RemoveEverything)
+        .Some(.DeleteNote(id)) => s.delete_note(id)
+        .None => {}
+    }
+}
+
+priv fn State.escape(mut s: State) {
+    if s.question is .Some(_) { s.question = .None; return }
+    if !s.notice.is_empty() { s.notice = ""; return }
+    if s.route != .Reader { return }
+    if s.r.drag != .None { s.r.drag = .None; s.r.stroke = []; return }
+    if s.r.selection is .Some(_) { s.r.selection = .None; return }
+    if s.r.finding { s.r.finding = false; s.r.hits = []; return }
+    if s.r.tool != .Select { s.r.tool = .Select; return }
+    s.r.chosen = ""
+}
+
+// Laying out and moving around
+
+pub fn Reader.room(r: Reader, w: f32, h: f32) -> (f32, f32) {
+    let wide = w - RAIL_W - (if r.side == .None { 0.0 } else { THUMBS_W }) - (if r.panel { PANEL_W } else { 0.0 })
+    (std.num.max(wide, 160.0), std.num.max(h - BAR_H - TOOLS_H, 120.0))
+}
+
+/// Rebuilds the list of pages for the room there is, keeping the same place in view.
+pub fn Reader.relayout(mut r: Reader, w: f32, h: f32) {
+    if r.boxes.is_empty() { return }
+    let (page, share) = r.place()
+    let (wide, tall) = r.room(w, h)
+    let (pw, ph) = r.boxes[page].shown()
+    if r.fit == 1 { r.zoom = (wide.to_f64() - 28.0) / pw }
+    if r.fit == 2 { r.zoom = std.num.min((wide.to_f64() - 28.0) / pw, (tall - PAGE_GAP).to_f64() / ph) }
+    r.zoom = std.num.clamp(r.zoom, MIN_ZOOM, MAX_ZOOM)
+    r.tall = tall
+    r.list = list_of([r.row(i) for i in 0..r.boxes.len()], tall, if r.single { 0.0 } else { 300.0 })
+    r.settle_pan(wide)
+    r.go_to(page, share)
+    let row = [THUMB_ROW for _ in r.boxes]
+    r.thumbs = list_of(row, h - BAR_H - TOOLS_H - 40.0, 200.0)
+    r.reveal_thumb()
+}
+
+/// How tall a page's row is. One page at a time, a row always fills the window.
+pub fn Reader.row(r: Reader, page: u64) -> f32 {
+    let own = (r.boxes[page].shown().1 * r.zoom).to_f32() + PAGE_GAP
+    if r.single { std.num.max(own, r.tall) } else { own }
+}
+
+/// Scrolls inside the one page shown; pushing on past its end turns the page.
+priv fn Reader.scroll_single(mut r: Reader, dy: f32) {
+    let top = r.top_of(r.page)
+    let most = top + r.row(r.page) - r.tall
+    let now = (r.list.offset().to_f64() / 64.0).to_f32()
+    let next = std.num.clamp(now + dy, top, most)
+    let _ = r.list.scroll_to(ui.engine.units(next))
+    let rest = (now + dy - next).to_f64()
+    if rest == 0.0 { r.push = 0.0; return }
+    if rest * r.push < 0.0 { r.push = 0.0 }
+    r.push += rest
+    if r.push > 260.0 && r.page + 1 < r.boxes.len() { r.push = 0.0; r.go_to(r.page + 1, 0.0) }
+    if r.push < -260.0 && r.page > 0 {
+        r.push = 0.0
+        r.go_to(r.page - 1, 0.0)
+        let _ = r.list.scroll_to(ui.engine.units(r.top_of(r.page) + r.row(r.page) - r.tall))
+    }
+}
+
+/// The page at the top of the window and how far down it the window starts, from 0 to 1.
+pub fn Reader.place(r: Reader) -> (u64, f64) {
+    if r.list.len() != r.boxes.len() { return (std.num.min(r.page, r.boxes.len() - 1), 0.0) }
+    let at = r.list.offset()
+    let top: i64 = 0
+    for i in 0..r.boxes.len() {
+        let tall = ui.engine.units(r.row(i))
+        if at < top + tall || i + 1 == r.boxes.len() { return (i, std.num.clamp((at - top).to_f64() / tall.to_f64(), 0.0, 1.0)) }
+        top += tall
+    }
+    (0, 0.0)
+}
+
+pub fn Reader.top_of(r: Reader, page: u64) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..std.num.min(page, r.boxes.len()) { y += r.row(i) }
+    y
+}
+
+pub fn Reader.go_to(mut r: Reader, page: u64, share: f64) {
+    if r.boxes.is_empty() { return }
+    let p = std.num.min(page, r.boxes.len() - 1)
+    let tall = r.row(p)
+    let _ = r.list.scroll_to(ui.engine.units(r.top_of(p) + tall * share.to_f32()))
+    r.set_page(p)
+}
+
+/// Scrolls so a spot on a page is comfortably in view.
+pub fn Reader.show(mut r: Reader, page: u64, rect: Vec<f64>) {
+    if page >= r.boxes.len() { return }
+    let down = if rect.len() == 4 { r.boxes[page].rect_to_view(rect.view_of())[1] * r.zoom } else { 0.0 }
+    let y = r.top_of(page) + std.num.max(down.to_f32() - 120.0, 0.0)
+    let _ = r.list.scroll_to(ui.engine.units(y))
+    r.set_page(page)
+}
+
+priv fn Reader.set_page(mut r: Reader, page: u64) {
+    r.page = page
+    r.page_text = "${page + 1}"
+    r.reveal_thumb()
+}
+
+priv fn Reader.reveal_thumb(mut r: Reader) {
+    let _ = r.thumbs.scroll_to(ui.engine.units(std.num.max(THUMB_ROW * r.page.to_f32() - THUMB_ROW, 0.0)))
+}
+
+priv fn Reader.settle_pan(mut r: Reader, wide: f32) {
+    if r.boxes.is_empty() { return }
+    let most = std.num.max(r.boxes[r.page].shown().0 * r.zoom - wide.to_f64(), 0.0)
+    r.pan = std.num.clamp(r.pan, 0.0, most)
+}
+
+pub fn Reader.touch_all(mut r: Reader) { for i in 0..r.revs.len() { r.revs[i] += 1 } }
+
+priv fn State.zoom_to(mut s: State, zoom: f64) {
+    s.r.fit = 0
+    s.r.zoom = zoom
+    s.r.relayout(s.w, s.h)
+}
+
+// Reading and marking
+
+priv fn State.read(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .Scroll { dx, dy } => {
+            s.r.pan += dx.to_f64()
+            let (wide, _) = s.r.room(s.w, s.h)
+            s.r.settle_pan(wide)
+            if s.r.single { s.r.scroll_single(dy); return }
+            let _ = s.r.list.scroll_by(dy)
+            let (page, share) = s.r.place()
+            let next = if share > 0.6 && page + 1 < s.r.boxes.len() { page + 1 } else { page }
+            if next != s.r.page { s.r.set_page(next) }
+        }
+        .ZoomAt { dy } => s.zoom_to(s.r.zoom * (1.0 - std.num.clamp(dy.to_f64(), -40.0, 40.0) / 200.0))
+        .Zoom(by) => s.zoom_to(s.r.zoom * by)
+        .Fit(how) => { s.r.fit = how; s.r.relayout(s.w, s.h) }
+        .PageText(text) => s.r.page_text = move text
+        .PageGo => {
+            let n = std.num.parse_u64(s.r.page_text.trim()) ?? 0
+            if n >= 1 && n <= s.r.boxes.len() { s.r.go_to(n - 1, 0.0) } else { s.r.page_text = "${s.r.page + 1}" }
+        }
+        .Turn(way) => {
+            let to = s.r.page.to_i64() + way
+            if to >= 0 && to < s.r.boxes.len().to_i64() { s.r.go_to(to.to_u64(), 0.0) }
+        }
+        .GoPage(p) => s.r.go_to(p, 0.0)
+        .Single => { s.r.single = !s.r.single; s.r.relayout(s.w, s.h) }
+        .Fullscreen => c.fullscreen()
+        .Slide { share, held } => {
+            s.r.drag = if held { .Slide } else { .None }
+            if !held || s.r.boxes.is_empty() { return }
+            let all = s.r.top_of(s.r.boxes.len())
+            let _ = s.r.list.scroll_to(ui.engine.units(std.num.max(all * share.to_f32() - s.r.tall / 2.0, 0.0)))
+            let (page, _) = s.r.place()
+            s.r.set_page(page)
+            if s.r.single { s.r.go_to(page, 0.0) }
+        }
+        .Side(side) => { s.r.side = if s.r.side == side { .None } else { side }; s.r.relayout(s.w, s.h) }
+        .Panel => { s.r.panel = !s.r.panel; s.r.relayout(s.w, s.h) }
+        .ThumbScroll(dy) => { let _ = s.r.thumbs.scroll_by(dy) }
+        .Find(open) => {
+            s.r.finding = open
+            if open { c.focus(ui.key("root").child("app").child("main").child("bar").child("query")) } else { s.r.hits = []; s.r.query = "" }
+        }
+        .Query(text) => { s.r.query = move text; s.r.hits = []; s.r.hit = 0; s.r.searched = 0 }
+        .NextHit(way) => {
+            let n = s.r.hits.len()
+            if n == 0 { return }
+            s.r.hit = ((s.r.hit + n).to_i64() + way).to_u64() % n
+            s.r.show_hit()
+        }
+        .Pick(tool) => {
+            s.r.tool = if s.r.tool == tool { .Select } else { tool }
+            // A tool chosen while text is selected acts on that text at once.
+            if tool.marks_text() && s.r.selection is .Some(_) { s.mark(tool.kind()); s.r.tool = .Select }
+            if tool.marks_text() { s.r.color = s.settings.highlight_color.clone() } else if tool == .Pin { s.r.color = "#ffd400" } else if tool != .Select { s.r.color = "#e5342b" }
+        }
+        .Ink(hex) => s.r.color = move hex
+        .Pen(width) => s.r.width = width
+        .Mark(kind) => s.mark(kind)
+        .CopyText => if s.r.selection is .Some(sel) { s.todo.push(.Copy(sel.text.clone())) }
+        .Press { page, x, y, clicks } => s.press(page, x, y, clicks)
+        .Pull { page, x, y } => s.pull(page, x, y)
+        .Release { page, x, y } => s.release(page, x, y)
+        .Cancel => { s.r.drag = .None; s.r.stroke = [] }
+        .ImportNotes => s.todo.push(.ImportNotes)
+        .ExportNotes => s.todo.push(.ExportNotes)
+        .ExportText => s.todo.push(.ExportText)
+        .SaveAnnotated => s.todo.push(.SaveAnnotated)
+        other => s.jot(move other, mut c)
+    }
+}
+
+pub fn Reader.show_hit(mut r: Reader) {
+    if r.hit >= r.hits.len() { return }
+    let page = r.hits[r.hit].page
+    let first = r.hits[r.hit].lines[0].clone()
+    r.show(page, first)
+}
+
+/// Turns the selected text into a note.
+pub fn State.mark(mut s: State, kind: str) {
+    let sel = std.mem.replace(mut s.r.selection, .None)
+    let .Some(sel) = move sel else { return }
+    if sel.page >= s.r.boxes.len() || sel.lines.is_empty() { return }
+    let box = s.r.boxes[sel.page]
+    let quads = [box.quad(l.view_of()) for l in sel.lines]
+    let corners: Vec<f64> = []
+    for q in quads { corners.append_copy(q) }
+    let n = s.blank(kind, sel.page)
+    n.rect = bounds_of(corners)
+    n.quads = move quads
+    n.selected_text = sel.text.replace("\n", " ").trim()
+    n.color = s.r.color.clone()
+    s.add_note(move n)
+}
+
+pub fn State.blank(mut s: State, kind: str, page: u64) -> papercut.Note {
+    papercut.Note {
+        id: s.fresh_id(), page, kind: kind.clone(), color: s.r.color.clone(), width: s.r.width,
+        created_at: s.now.clone(), updated_at: s.now.clone(),
+    }
+}
+
+/// From a spot on screen, in points from the page's visible top left, to PDF space, kept on the page.
+priv fn Reader.spot(r: Reader, page: u64, x: f64, y: f64) -> (f64, f64) {
+    let b = r.boxes[page]
+    let (w, h) = b.shown()
+    b.to_pdf(std.num.clamp((x + r.pan_on(page)) / r.zoom, 0.0, w), std.num.clamp(y / r.zoom, 0.0, h))
+}
+
+/// How far a page is panned: only pages wider than the window are.
+pub fn Reader.pan_on(r: Reader, page: u64) -> f64 {
+    if page >= r.boxes.len() { return 0.0 }
+    std.num.min(r.pan, r.boxes[page].shown().0 * r.zoom)
+}
+
+priv fn State.press(mut s: State, page: u64, vx: f64, vy: f64, clicks: u32) {
+    if page >= s.r.boxes.len() { return }
+    let (x, y) = s.r.spot(page, vx, vy)
+    s.r.stroke = []
+    s.r.shift = Offset {}
+    match s.r.tool {
+        .Pin => {
+            let n = s.blank("note", page)
+            let b = s.r.boxes[page]
+            let (px, py) = b.to_view(x, y)
+            n.rect = b.rect_to_pdf([px - 10.0, py - 10.0, px + 10.0, py + 10.0])
+            s.add_note(move n)
+            s.r.tool = .Select
+        }
+        .Ink | .Rectangle | .Ellipse | .Arrow | .Text => {
+            s.r.stroke = [x, y]
+            s.r.drag = .Draw { page }
+        }
+        _ => {
+            s.r.selection = .None
+            if clicks >= 2 {
+                s.r.drag = .None
+                s.todo.push(.Select { page, x0: x, y0: y, x1: x, y1: y, mode: if clicks == 2 { 1 } else { 2 } })
+                return
+            }
+            if s.r.tool == .Select && s.r.hit_note(page, x, y) is .Some(i) {
+                s.r.chosen = s.r.notes[i].id.clone()
+                if s.r.notes[i].quads.is_empty() { s.r.drag = .Move { page, x, y, moved: false }; return }
+            }
+            s.r.drag = .Text { page, x, y, moved: false }
+        }
+    }
+}
+
+priv fn State.pull(mut s: State, page: u64, vx: f64, vy: f64) {
+    if page >= s.r.boxes.len() { return }
+    let (x, y) = s.r.spot(page, vx, vy)
+    match s.r.drag {
+        .Text { page: p, x: x0, y: y0, moved } if p == page => {
+            if !moved && dist(x, y, x0, y0) * s.r.zoom < 3.0 { return }
+            s.r.drag = .Text { page, x: x0, y: y0, moved: true }
+            // Only the newest end point matters.
+            s.todo.retain({ t => !(t is .Select { .. }) })
+            s.todo.push(.Select { page, x0, y0, x1: x, y1: y, mode: 0 })
+        }
+        .Draw { page: p } if p == page => {
+            let n = s.r.stroke.len()
+            if s.r.tool == .Ink {
+                if n >= 2 && dist(x, y, s.r.stroke[n - 2], s.r.stroke[n - 1]) * s.r.zoom < 1.5 { return }
+                s.r.stroke.push(x); s.r.stroke.push(y)
+            } else { s.r.stroke = [s.r.stroke[0], s.r.stroke[1], x, y] }
+        }
+        .Move { page: p, x: x0, y: y0, moved } if p == page => {
+            if !moved && dist(x, y, x0, y0) * s.r.zoom < 3.0 { return }
+            s.r.drag = .Move { page, x: x0, y: y0, moved: true }
+            s.r.shift = Offset { x: x - x0, y: y - y0 }
+        }
+        _ => {}
+    }
+}
+
+priv fn dist(x0: f64, y0: f64, x1: f64, y1: f64) -> f64 { ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt() }
+
+priv fn State.release(mut s: State, page: u64, vx: f64, vy: f64) {
+    s.pull(page, vx, vy)
+    let drag = s.r.drag
+    s.r.drag = .None
+    match drag {
+        .Text { page: p, x, y, moved } => {
+            if moved { if s.r.tool.marks_text() { s.todo.push(.Finish { page: p }) }; return }
+            if s.r.hit_note(p, x, y) is .None { s.r.chosen = "" }
+            s.todo.push(.Link { page: p, x, y })
+        }
+        .Move { moved, .. } => {
+            if !moved { return }
+            let by = s.r.shift
+            let id = s.r.chosen.clone()
+            s.r.shift = Offset {}
+            s.edit(id, "", { mut n => move_note(mut n, by.x, by.y) })
+        }
+        .Draw { page: p } => s.finish_drawing(p)
+        .Slide | .None => {}
+    }
+}
+
+priv fn State.finish_drawing(mut s: State, page: u64) {
+    let path = std.mem.replace(mut s.r.stroke, [])
+    let tool = s.r.tool
+    if path.len() < 4 && tool == .Text {
+        // A click makes a box of a useful size.
+        let b = s.r.boxes[page]
+        let (x, y) = b.to_view(path[0], path[1])
+        let (x1, y1) = b.to_pdf(x + 180.0, y + 48.0)
+        path.push(x1); path.push(y1)
+    }
+    if path.len() < 4 { return }
+    let n = s.blank(tool.kind(), page)
+    let b = bounds_of(path)
+    let small = (b[2] - b[0]) * s.r.zoom < 4.0 && (b[3] - b[1]) * s.r.zoom < 4.0
+    if small && tool != .Ink { return }
+    let pad = if tool == .Ink { n.width / 2.0 } else if tool == .Arrow { 6.0 + n.width * 3.0 } else { 0.0 }
+    n.rect = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+    if tool == .Ink || tool == .Arrow { n.strokes = [move path] }
+    if tool == .Text { n.content = "Text" }
+    s.add_note(move n)
+    if tool == .Text { s.r.tool = .Select }
+}
+
+// The notes panel
+
+/// Where the text field for one line of a note lives.
+pub fn line_id(note: str, at: u64) -> ui.Id { ui.key("root").child("app").child("main").child("body").child("panel").child("notes").child(note).child("line$at") }
+
+priv fn State.jot(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    match move msg {
+        .ChooseNote(id) => {
+            s.r.chosen = id.clone()
+            if s.r.note_at(id) is .Some(i) {
+                let top = s.r.root_of(i)
+                let page = s.r.notes[top].page
+                let rect = s.r.notes[top].rect.clone()
+                s.r.show(page, rect)
+            }
+        }
+        .NoteLine { at, text } => {
+            let id = s.r.chosen.clone()
+            s.edit(id, "text $id", { mut n => n.content = with_line(n.content, at, .Some(text.clone())) })
+        }
+        .NoteBreak(at) => {
+            let id = s.r.chosen.clone()
+            s.edit(id, "", { mut n =>
+                let lines = n.content.split("\n")
+                let _ = try lines.insert(std.num.min(at + 1, lines.len()), "")
+                n.content = std.text.join(lines, "\n")
+            })
+            c.focus(line_id(id, at + 1))
+        }
+        .NoteJoin(at) => if at > 0 {
+            let id = s.r.chosen.clone()
+            s.edit(id, "", { mut n => n.content = with_line(n.content, at, .None) })
+            c.focus(line_id(id, at - 1))
+        }
+        .Reply(id) => {
+            let .Some(i) = s.r.note_at(id) else { return }
+            if s.r.depth(id) >= s.settings.note_depth { return }
+            let n = s.blank("reply", s.r.notes[i].page)
+            n.parent_id = id.clone()
+            n.color = s.r.notes[i].color.clone()
+            let made = n.id.clone()
+            s.r.closed.retain({ x => x != id })
+            s.add_note(move n)
+            c.focus(line_id(made, 0))
+        }
+        .Fold(id) => {
+            if s.r.closed.contains(id) { s.r.closed.retain({ x => x != id }) } else { s.r.closed.push(move id) }
+            s.r.arrange()
+        }
+        .FoldAll => {
+            let open = s.r.closed.is_empty()
+            s.r.closed = []
+            if open { for row in s.r.rows { if row.replies > 0 { s.r.closed.push(s.r.notes[row.at].id.clone()) } } }
+            s.r.arrange()
+        }
+        .Recolor(hex) => { let id = s.r.chosen.clone(); s.edit(id, "", { mut n => n.color = hex.clone() }) }
+        .Rewidth(w) => { let id = s.r.chosen.clone(); s.edit(id, "", { mut n => n.width = w }) }
+        .Rekind(kind) => { let id = s.r.chosen.clone(); s.edit(id, "", { mut n => n.kind = kind.clone() }) }
+        .DeleteChosen => if !s.r.chosen.is_empty() {
+            let id = s.r.chosen.clone()
+            if s.r.thread(id).len() > 1 { s.question = .Some(.DeleteNote(move id)) } else { s.delete_note(id) }
+        }
+        .NextNote(way) => {
+            let tops: Vec<u64> = []
+            for row in s.r.rows { if row.depth == 0 { tops.push(row.at) } }
+            if tops.is_empty() { return }
+            let now: Option<u64> = .None
+            for k in 0..tops.len() { if s.r.notes[tops[k]].id == s.r.chosen { now = .Some(k) } }
+            let n = tops.len().to_i64()
+            let to = if now is .Some(k) { (k.to_i64() + way + n) % n } else if way > 0 { 0 } else { n - 1 }
+            s.jot(.ChooseNote(s.r.notes[tops[to.to_u64()]].id.clone()), mut c)
+        }
+        .Filter => {
+            s.r.filtering = !s.r.filtering
+            if !s.r.filtering { s.r.only_kind = ""; s.r.only_color = ""; s.r.only_text = ""; s.r.arrange() }
+        }
+        .OnlyKind(kind) => { s.r.only_kind = if s.r.only_kind == kind { "" } else { move kind }; s.r.arrange() }
+        .OnlyColor(hex) => { s.r.only_color = if s.r.only_color == hex { "" } else { move hex }; s.r.arrange() }
+        .OnlyText(text) => { s.r.only_text = move text; s.r.arrange() }
+        .MoreNotes => s.r.shown_notes += 200
+        _ => {}
+    }
+}
+
+/// The first note of the thread that note `at` belongs to.
+pub fn Reader.root_of(r: Reader, at: u64) -> u64 {
+    let i = at
+    for _ in 0..r.notes.len() {
+        let .Some(up) = r.note_at(r.notes[i].parent_id) else { break }
+        i = up
+    }
+    i
+}
+
+/// `content` with line `at` replaced, or taken out.
+pub fn with_line(content: str, at: u64, text: Option<str>) -> str {
+    let lines = content.split("\n")
+    if at >= lines.len() { return content.clone() }
+    if text is .Some(t) { lines[at] = t.clone() } else { let _ = try lines.remove(at) }
+    std.text.join(lines, "\n")
+}
+
+// Compressing
+
+priv fn State.compress(mut s: State, move msg: Msg) {
+    match move msg {
+        .Mode(maximum) => { s.c.maximum = maximum; s.c.options = if maximum { MAXIMUM } else { LOSSLESS } }
+        .Option(kind) => match kind {
+            "info" => s.c.options.drop_info = !s.c.options.drop_info
+            "xmp" => s.c.options.drop_xmp = !s.c.options.drop_xmp
+            "thumbnail" => s.c.options.drop_thumbnails = !s.c.options.drop_thumbnails
+            _ => s.c.options.drop_editor = !s.c.options.drop_editor
+        }
+        .Items => s.c.open_items = !s.c.open_items
+        .Xmp => s.c.open_xmp = !s.c.open_xmp
+        .Start => s.todo.push(.Start)
+        .Stop => s.todo.push(.Stop)
+        .Again => { s.c.stage = .Ready; s.c.result = .None; s.c.checks = [] }
+        .Fresh => s.c = Compress { options: LOSSLESS, seen: .None, result: .None }
+        .ReportCopy => s.todo.push(.ReportCopy)
+        .ReportSave => s.todo.push(.ReportSave)
+        .SaveResult => if !s.c.result_id.is_empty() { s.todo.push(.SaveCopy(s.c.result_id.clone())) }
+        .OpenResult => if !s.c.result_id.is_empty() { s.todo.push(.Open { id: s.c.result_id.clone(), note: "" }) }
+        _ => {}
+    }
+}

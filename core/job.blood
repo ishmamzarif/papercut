@@ -1,0 +1,178 @@
+/// One piece of work, described in JSON and run in slices, so an app can show progress and stop it.
+/// The browser reaches this through WebAssembly; the macOS app calls the same functions directly.
+namespace papercut
+
+@derive(std.Json)
+priv struct SourceOp {
+    name: str
+    length: u64
+}
+
+@derive(std.Json)
+priv struct Op {
+    op: str
+    options: OptimizeOptions = OptimizeOptions { drop_info: false, drop_xmp: false, drop_thumbnails: false, drop_editor: false }
+    sources: Vec<SourceOp> = []
+    picks: Vec<Pick> = []
+    notes: Option<NoteFile>
+    others: Option<NoteFile>
+    author: str = ""
+    text: str = ""
+    total: u64 = 0
+    keep_repeats: bool = false
+    pages: Vec<u64> = []
+    report: Option<Report>
+}
+
+@derive(Copy, Eq)
+pub enum JobState {
+    Running,
+    Done,
+    Failed,
+}
+
+pub struct Job {
+    priv optimizer: Option<Optimizer>
+    pub state: JobState
+    /// JSON describing the result, or `{"error": ".."}`.
+    pub meta: str
+    pub output: Vec<u8>
+    pub done: u64
+}
+
+@derive(std.Json)
+priv struct Failure {
+    error: str
+}
+
+@derive(std.Json)
+priv struct Value {
+    value: str
+}
+
+@derive(std.Json)
+priv struct PageList {
+    pages: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct LinkResult {
+    /// `file`, `folder`, `editor`, `bad_id` or `not_drive`.
+    kind: str
+    url: str
+}
+
+priv fn failed(message: str) -> Job {
+    Job { optimizer: .None, state: .Failed, meta: std.json.encode(Failure { error: message.clone() }), output: [], done: 0 }
+}
+
+priv fn finished(move meta: str, move output: Vec<u8>) -> Job {
+    Job { optimizer: .None, state: .Done, meta: move meta, output: move output, done: 0 }
+}
+
+/// Starts the work `op` describes on `blob`, the input files one after another.
+pub fn Job.start(op: [u8], blob: [u8]) -> Job {
+    let o = std.json.decode_bytes<Op>(op) catch { e => return failed("The request was not understood: ${e.format()}") }
+    match o.op {
+        "optimize" | "inspect" => {
+            let copy: Vec<u8> = Vec.with_capacity(blob.len())
+            copy.push_bytes(blob)
+            let options = if o.op == "inspect" { OptimizeOptions { drop_info: true, drop_xmp: true, drop_thumbnails: true, drop_editor: true } } else { o.options }
+            match move (try Optimizer.open(move copy, options, o.op == "inspect")) {
+                .Ok(opt) => Job { optimizer: .Some(move opt), state: .Running, meta: "", output: [], done: 0 },
+                .Err(e) => failed(explain(e)),
+            }
+        },
+        "assemble" => {
+            let sources: Vec<(str, Vec<u8>)> = []
+            let at: u64 = 0
+            for s in o.sources {
+                if s.length > blob.len() - at { return failed("The request was cut short.") }
+                let part: Vec<u8> = Vec.with_capacity(s.length)
+                part.push_bytes(blob[at..at + s.length])
+                at += s.length
+                sources.push((s.name.clone(), move part))
+            }
+            match move (try assemble(sources, o.picks.view_of())) {
+                .Ok((bytes, report)) => finished(std.json.encode(report), move bytes),
+                .Err(e) => failed(explain(e)),
+            }
+        },
+        "annotate" => {
+            let .Some(file) = o.notes else { return failed("There are no notes to save.") }
+            match move (try save_annotated(blob, file.notes.view_of(), o.author)) {
+                .Ok(bytes) => finished("{}", move bytes),
+                .Err(e) => failed(explain(e)),
+            }
+        },
+        "read_notes" => match move (try NoteFile.parse(blob)) {
+            .Ok(file) => finished(file.to_json(), []),
+            .Err(e) => failed(e.message),
+        },
+        "merge_notes" => {
+            let .Some(mine) = o.notes else { return failed("There are no notes to join.") }
+            let .Some(theirs) = o.others else { return failed("There are no notes to join.") }
+            finished(merge_notes(mine, theirs).to_json(), [])
+        },
+        "notes_markdown" => {
+            let .Some(file) = o.notes else { return failed("There are no notes to export.") }
+            finished(std.json.encode(Value { value: file.to_markdown() }), [])
+        },
+        "report_text" => {
+            let .Some(report) = o.report else { return failed("There is no report.") }
+            finished(std.json.encode(Value { value: report.to_text(o.text) }), [])
+        },
+        "ranges" => match move (try ranges.parse(o.text, o.total, o.keep_repeats)) {
+            .Ok(pages) => finished(std.json.encode(PageList { pages: move pages }), []),
+            .Err(e) => failed(e.message()),
+        },
+        "format_ranges" => finished(std.json.encode(Value { value: ranges.format(o.pages) }), []),
+        "drive" => {
+            let (kind, url) = match move drive.parse(o.text) {
+                .File(id) => ("file", drive.direct_url(id)),
+                .Folder(id) => ("folder", drive.folder_url(id)),
+                .Editor(what) => ("editor", what),
+                .BadId => ("bad_id", ""),
+                .NotDrive => ("not_drive", ""),
+            }
+            finished(std.json.encode(LinkResult { kind, url }), [])
+        },
+        _ => failed("Unknown request: ${o.op}"),
+    }
+}
+
+/// Runs for about `budget` input bytes.
+pub fn Job.step(mut j: Job, budget: u64) -> JobState {
+    if !(j.state is .Running) { return j.state }
+    let .Some(opt) = std.mem.replace(mut j.optimizer, .None) else { return j.state }
+    match try opt.step(budget) {
+        .Ok(finished) => {
+            j.done = opt.done
+            if finished {
+                j.meta = std.json.encode(opt.report)
+                j.output = opt.take_output()
+                j.state = .Done
+            } else {
+                j.optimizer = .Some(move opt)
+            }
+        },
+        .Err(e) => {
+            j.meta = std.json.encode(Failure { error: explain(e) })
+            j.state = .Failed
+        },
+    }
+    j.state
+}
+
+/// A reason a person can act on, with the parser's own words after it.
+pub fn explain(e: pdf.Error) -> str {
+    match e {
+        .Unsupported { what } => if what.contains("ncrypt") {
+            "This PDF is password-protected or encrypted. Remove the protection in the app that made it, then try again."
+        } else { "Papercut's engine does not support this PDF yet: $what." },
+        .InvalidHeader => "This file is not a PDF.",
+        .InvalidPageRange { msg } => "Check the pages: $msg.",
+        .LimitExceeded { what } => "This PDF goes past a safety limit ($what).",
+        _ => "This PDF is damaged and could not be read safely: ${pdf.format_pdf_error(e)}.",
+    }
+}

@@ -1,0 +1,258 @@
+/// Home, Drive, the library, all notes, and settings.
+namespace papercut_mac
+
+const FILE_NOTE: str = "Copy the link of the file, not the folder: Share → Get link."
+
+fn kind_name(kind: str) -> str {
+    match kind { "processed" => "Processed", "annotated" => "Annotated", "extracted" => "Extracted", _ => "Original" }
+}
+
+/// A place to drop files, which is also a button.
+pub fn drop_zone(mut v: ui.View<Msg>, l: Look, key: str, title: str, help: str, label: str) {
+    let st = v.style(ui.Style { bg: .Some(l.raise), border_w: 1.0, border: .Some(l.line_strong), hover_border: .Some(l.faint), pad: ui.Insets.all(24.0) })
+    v.col(key, ui.Box { style: st, gap: 12.0 }) { mut v =>
+        v.text("title", title, l.t_heading)
+        say(mut v, "help", help, l.t_soft)
+        v.row("act", ui.Box { pad: ui.Insets { top: 6.0 } }) { mut v => button(mut v, l, "choose", label, .Primary, true, .ChooseFiles) }
+    }
+}
+
+fn drive_form(mut v: ui.View<Msg>, l: Look, s: State) {
+    v.col("drive", ui.Box { gap: 12.0 }) { mut v =>
+        input(mut v, l, "link", "https://drive.google.com/file/d/…", s.drive, .Fill, { move t => .Drive(move t) })
+        say(mut v, "note", FILE_NOTE, l.t_help)
+        if s.drive.trim().is_empty() { return }
+        match papercut.drive.parse(s.drive) {
+            .File(id) => {
+                let st = v.style(ui.Style { bg: .Some(l.raise), border_w: 1.0, border: .Some(l.line), pad: ui.Insets.all(14.0) })
+                v.col("result", ui.Box { style: st, gap: 12.0 }) { mut v =>
+                    say(mut v, "url", papercut.drive.direct_url(id), l.t_body)
+                    v.row("acts", ui.Box { gap: 10.0 }) { mut v =>
+                        button(mut v, l, "open", "Open in your browser", .Primary, true, .OpenDirect)
+                        button(mut v, l, "copy", if s.copied { "Copied" } else { "Copy link" }, .Plain, true, .CopyDirect)
+                    }
+                }
+            }
+            .Folder(id) => {
+                warning(mut v, l, "folder", "This is a folder link. $FILE_NOTE")
+                button(mut v, l, "open", "Open the folder", .Plain, true, .OpenFolder(id.clone()))
+            }
+            .Editor => warning(mut v, l, "editor", "This is a Google Docs, Sheets or Slides link, not a PDF. In Google, choose File → Download → PDF, then open that file here.")
+            .BadId => warning(mut v, l, "bad", "This looks like a Drive link, but part of it is missing. Copy it again.")
+            .NotDrive => warning(mut v, l, "other", "This is not a Google Drive link.")
+        }
+    }
+}
+
+/// Two halves side by side, or one above the other in a narrow window.
+fn halves(mut v: ui.View<Msg>, wide: bool, left: (mut ui.View<Msg>) -> (), right: (mut ui.View<Msg>) -> ()) {
+    if wide {
+        v.row("halves", ui.Box { gap: 40.0 }) { mut v =>
+            v.col("left", ui.Box {}) { mut v => left(mut v) }
+            v.col("right", ui.Box { gap: 14.0 }) { mut v => right(mut v) }
+        }
+    } else {
+        v.col("halves", ui.Box { gap: 30.0 }) { mut v =>
+            v.col("left", ui.Box {}) { mut v => left(mut v) }
+            v.col("right", ui.Box { gap: 14.0 }) { mut v => right(mut v) }
+        }
+    }
+}
+
+pub fn home(mut v: ui.View<Msg>, l: Look, s: State) {
+    page(mut v, l, "home", "Read it. Mark it.\nCut it down.", "Papercut does all its work on this Mac. Your PDFs and notes are never uploaded.") { mut v =>
+        halves(mut v, s.w > 980.0, { mut v =>
+            drop_zone(mut v, l, "open", "Open a PDF", "Drop a file anywhere in this window, or choose one. The original is never changed.", "Choose PDFs")
+        }, { mut v =>
+            v.text("drive_title", "Open from Google Drive", l.t_heading)
+            drive_form(mut v, l, s)
+        })
+        section(mut v, l, "recent", "Recent") { mut v =>
+            if s.entries.is_empty() { say(mut v, "none", "Files you open are listed here, with the page you stopped at.", l.t_help) }
+            documents(mut v, l, s, s.recent(""), 8)
+        }
+    }
+}
+
+pub fn drive_page(mut v: ui.View<Msg>, l: Look, s: State) {
+    page(mut v, l, "drive_page", "Google Drive", "Paste a Drive link and get one that opens the PDF straight in your browser, using the Google account you are already signed in to.") { mut v =>
+        halves(mut v, s.w > 980.0, { mut v =>
+            v.col("form", ui.Box { gap: 14.0 }) { mut v =>
+                v.text("title", "Get the direct link", l.t_heading)
+                drive_form(mut v, l, s)
+            }
+        }, { mut v =>
+            drop_zone(mut v, l, "bring", "Then bring the PDF here to mark it up", "Papercut cannot reach into your Drive. Save the PDF from the tab that opened, then drop it here to annotate, compress or cut it.", "Choose PDFs")
+        })
+        section(mut v, l, "trouble", "If the link does not open the PDF") { mut v =>
+            v.col("words", ui.Box { max_w: 760.0 }) { mut v => say(mut v, "help", "Google decides what happens next. It may ask you to sign in or to request access, download the file instead of showing it, or show a warning page first when the file is large.", l.t_help) }
+        }
+    }
+}
+
+/// Documents whose name has `words`, newest first.
+pub fn State.recent(s: State, words: str) -> Vec<Entry> {
+    let want = words.trim().lower()
+    let out: Vec<Entry> = []
+    for e in s.entries { if want.is_empty() || e.name.lower().contains(want) { out.push(e.clone()) } }
+    out.sort_by { a, b => std.text.cmp(b.opened, a.opened) }
+    out
+}
+
+fn documents(mut v: ui.View<Msg>, l: Look, s: State, list: Vec<Entry>, most: u64) {
+    if list.is_empty() { return }
+    let room = ((s.w - SIDE_W - 96.0 - 250.0) / 8.6).to_u64()
+    v.col("docs", ui.Box {}) { mut v =>
+        rule(mut v, l, "top")
+        for i in 0..std.num.min(list.len(), most) {
+            let e = list[i].clone()
+            let open = s.menu == e.id
+            let st = v.style(ui.Style { hover_bg: .Some(l.raise), pad: ui.Insets.xy(8.0, 11.0) })
+            v.col(e.id, ui.Box {}) { mut v =>
+                v.row("line", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    v.col("open", ui.Box { style: st, gap: 2.0 }) { mut v =>
+                        v.on_click(.Open(e.id.clone()))
+                        v.describe_click_label("Open ${e.name}")
+                        v.text("name", short(e.name, std.num.clamp(room, 16, 90)), l.t_strong)
+                        let notes = if e.notes > 0 { ", ${plural(e.notes, "note")}" } else { "" }
+                        let at = if e.page > 0 { "page ${e.page + 1} of ${e.pages}" } else { plural(e.pages, "page") }
+                        v.text("facts", "$at, ${papercut.format_bytes(e.size)}$notes", l.t_help)
+                    }
+                    if e.kind != "original" { stamp(mut v, l, "kind", e.kind, false) }
+                    v.text("day", if e.opened.len() >= 10 { e.opened[0..10].clone() } else { "" }, l.t_help)
+                    icon(mut v, l, "more", "ellipsis", "More for ${e.name}", open, true, .Menu(e.id.clone()))
+                }
+                if open {
+                    v.row("acts", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, bottom: 10.0 } }) { mut v =>
+                        button(mut v, l, "compress", "Compress", .Quiet, true, .UseIn { id: e.id.clone(), route: .Compress })
+                        button(mut v, l, "merge", "Merge", .Quiet, true, .UseIn { id: e.id.clone(), route: .Merge })
+                        button(mut v, l, "extract", "Extract", .Quiet, true, .UseIn { id: e.id.clone(), route: .Extract })
+                        button(mut v, l, "save", "Save a copy", .Quiet, true, .SaveCopy(e.id.clone()))
+                        button(mut v, l, "reveal", "Show in Finder", .Quiet, true, .Reveal(e.id.clone()))
+                        button(mut v, l, "delete", "Delete", .Quiet, true, .Ask(.RemoveDocument(e.id.clone())))
+                    }
+                }
+                rule(mut v, l, "line_below")
+            }
+        }
+        if list.len() > most && most > 8 { v.text("more", "${list.len() - most} more. Search by name to find them.", l.t_help) }
+    }
+}
+
+pub fn library(mut v: ui.View<Msg>, l: Look, s: State) {
+    page(mut v, l, "library", "Library", "") { mut v =>
+        v.col("all", ui.Box { gap: 20.0 }) { mut v =>
+            input(mut v, l, "search", "search by name", s.search, .Fill, { move t => .Search(move t) })
+            let kinds: [str; 5] = ["", "original", "processed", "annotated", "extracted"]
+            let names: Vec<(str, bool)> = []
+            for k in kinds { names.push((if k.is_empty() { "All" } else { kind_name(k) }, s.shelf == k)) }
+            tabs(mut v, l, "kinds", names) { i => .Shelf(match i { 1 => "original", 2 => "processed", 3 => "annotated", 4 => "extracted", _ => "" }) }
+            let list = s.recent(s.search)
+            list.retain({ e => s.shelf.is_empty() || e.kind == s.shelf })
+            if list.is_empty() { say(mut v, "none", if s.entries.is_empty() { "The library is empty. Open a PDF and it will be kept here." } else { "Nothing matches." }, l.t_help) }
+            documents(mut v, l, s, list, 120)
+        }
+    }
+}
+
+pub fn annotations(mut v: ui.View<Msg>, l: Look, s: State) {
+    page(mut v, l, "annotations", "Annotations", "Every note in every document. Pick one to go to its place on the page.") { mut v =>
+        input(mut v, l, "search", "search all notes", s.search, .Fill, { move t => .Search(move t) })
+        let want = s.search.trim().lower()
+        let left: u64 = 250
+        let any = false
+        for f in s.everything {
+            let hits: Vec<u64> = []
+            for i in 0..f.notes.len() { if want.is_empty() || "${f.notes[i].content}\n${f.notes[i].selected_text}".lower().contains(want) { hits.push(i) } }
+            if hits.is_empty() || left == 0 { continue }
+            any = true
+            let id = f.document.hash.clone()
+            let name = if s.entry(id) is .Some(e) { e.name.clone() } else { f.document.name.clone() }
+            v.col(id, ui.Box {}) { mut v =>
+                v.row("head", ui.Box { justify: .SpaceBetween, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+                    v.text("name", short(name, 60), l.t_heading)
+                    v.text("count", plural(hits.len(), "note"), l.t_help)
+                }
+                rule(mut v, l, "top")
+                for k in 0..std.num.min(hits.len(), left) {
+                    let n = f.notes[hits[k]].clone()
+                    let st = v.style(ui.Style { hover_bg: .Some(l.raise), pad: ui.Insets.xy(8.0, 10.0) })
+                    v.row(n.id, ui.Box { style: st, gap: 12.0 }) { mut v =>
+                        v.on_click(.OpenAt { id: id.clone(), note: n.id.clone(), page: n.page })
+                        let bar = v.style(ui.Style { bg: .Some(color_of(n.color)) })
+                        v.rect("bar", ui.Box { style: bar, w: fixed(4.0), h: .Fill, min_h: 20.0 })
+                        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                            if !n.selected_text.is_empty() { say(mut v, "quote", "“${start_of(n.selected_text, 240)}”", l.t_soft) }
+                            let own = if n.content.is_empty() && n.selected_text.is_empty() { kind_label(n.kind) } else { start_of(n.content, 400) }
+                            if !own.is_empty() { say(mut v, "text", own, l.t_body) }
+                            v.text("facts", "page ${n.page + 1}, ${kind_label(n.kind).lower()}", l.t_help)
+                        }
+                    }
+                }
+                left -= std.num.min(hits.len(), left)
+            }
+        }
+        if !any { say(mut v, "none", if want.is_empty() { "You have no notes yet. Open a PDF, select some text, and highlight it." } else { "No note matches." }, l.t_help) }
+        if left == 0 { say(mut v, "more", "Only the first 250 are listed. Search to find the others.", l.t_help) }
+    }
+}
+
+const KEYS: [(str, str); 15] = [
+    ("⌘ F", "Search in the document"), ("⌘ O", "Open a PDF"), ("← →", "Previous or next page"), ("space", "Scroll down a screen"),
+    ("+ − 0", "Zoom in, zoom out, fit the width"), ("F", "Full screen"), ("H U S C", "Highlight, underline, strike through or comment"),
+    ("N", "Place a sticky note"), ("D", "Draw"), ("[ ]", "Previous or next note"), ("delete", "Delete the chosen note"),
+    ("⌘ Z", "Undo a change to notes"), ("⇧ ⌘ Z", "Redo it"), ("⌘ C", "Copy the selected text"), ("esc", "Put the tool away"),
+]
+
+pub fn settings(mut v: ui.View<Msg>, l: Look, s: State) {
+    page(mut v, l, "settings", "Settings", "") { mut v =>
+        section(mut v, l, "look", "Look") { mut v =>
+            let now = s.settings.theme.clone()
+            tabs(mut v, l, "theme", [("Ink", now == "dark"), ("Paper", now == "light"), ("Same as macOS", now == "system")]) { i => .Theme(match i { 0 => "dark", 1 => "light", _ => "system" }) }
+            tick(mut v, l, "dim", "Darken pages while reading", s.settings.dim_pages, true, .Dim(!s.settings.dim_pages))
+        }
+        section(mut v, l, "notes", "Notes") { mut v =>
+            v.row("depth", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("label", "Levels of replies", l.t_body)
+                let n = s.settings.note_depth
+                icon(mut v, l, "less", "minus", "Fewer levels", false, n > 1, .Depth(std.num.max(n, 2) - 1))
+                v.text("n", "$n", l.t_strong)
+                icon(mut v, l, "plus", "plus", "More levels", false, n < 10, .Depth(n + 1))
+            }
+            say(mut v, "depth_help", "Lowering this never removes replies you already have.", l.t_help)
+            v.row("color", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("label", "Colour for marked text", l.t_body)
+                swatches(mut v, l, "pick", s.settings.highlight_color, { move hex => .HighlightColor(move hex) })
+            }
+            v.row("author", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.text("label", "Your name", l.t_body)
+                input(mut v, l, "name", "optional", s.settings.author, fixed(240.0), { move t => .Author(move t) })
+            }
+            say(mut v, "author_help", "Written into notes only when you save an annotated PDF.", l.t_help)
+        }
+        section(mut v, l, "storage", "Storage") { mut v =>
+            let all: u64 = 0
+            for e in s.entries { all += e.size }
+            v.text("size", "${plural(s.entries.len(), "document")}, ${papercut.format_bytes(all)}", l.t_body)
+            v.col("words", ui.Box { max_w: 760.0 }) { mut v => say(mut v, "help", "Copies of the PDFs you open and all your notes are kept in Papercut's folder on this Mac. To back everything up, copy that folder. The files you opened are never changed.", l.t_help) }
+            v.row("acts", ui.Box { gap: 10.0 }) { mut v =>
+                button(mut v, l, "show", "Show the folder in Finder", .Plain, true, .ShowFolder)
+                button(mut v, l, "delete", "Delete everything", .Plain, !s.entries.is_empty(), .Ask(.RemoveEverything))
+            }
+        }
+        section(mut v, l, "keys", "Keyboard") { mut v =>
+            v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..KEYS.len() {
+                    let (key, what) = KEYS[i]
+                    v.row_ix(i, ui.Box { gap: 16.0 }) { mut v =>
+                        v.text_box("key", key, fixed(90.0), .Hug, l.t_strong)
+                        v.text("what", what, l.t_soft)
+                    }
+                }
+            }
+        }
+        section(mut v, l, "about", "About Papercut") { mut v =>
+            v.col("words", ui.Box { max_w: 760.0 }) { mut v => say(mut v, "help", "Version ${papercut.ENGINE_VERSION}. The app and its PDF engine are written in Blood. Pages are drawn by Apple's PDFKit. Papercut never connects to the internet; Drive links open in your browser.", l.t_help) }
+        }
+    }
+}

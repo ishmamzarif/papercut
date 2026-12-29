@@ -1,0 +1,459 @@
+/// The reader: toolbar, pages, what is drawn over them, thumbnails, contents and the notes panel.
+namespace papercut_mac
+
+pub fn reader(mut v: ui.View<Msg>, l: Look, s: State) {
+    top_bar(mut v, l, s)
+    rule(mut v, l, "bar_line")
+    if s.r.locked { password(mut v, l, s); return }
+    if s.r.boxes.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", "This document has no pages.", l.t_help) }
+        return
+    }
+    tool_bar(mut v, l, s)
+    rule(mut v, l, "tools_line")
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        if s.r.side == .Pages { thumbs(mut v, l, s) }
+        if s.r.side == .Contents { contents(mut v, l, s) }
+        pages(mut v, l, s)
+        if s.r.panel { panel(mut v, l, s) }
+    }
+    shortcuts(mut v, s)
+}
+
+fn top_bar(mut v: ui.View<Msg>, l: Look, s: State) {
+    let r = s.r
+    let ready = !r.boxes.is_empty()
+    v.row("bar", ui.Box { h: fixed(BAR_H - 1.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        icon(mut v, l, "pages", "sidebar.left", "Page pictures", r.side == .Pages, ready, .Side(.Pages))
+        icon(mut v, l, "contents", "list.bullet.indent", "Table of contents", r.side == .Contents, ready && !r.outline.is_empty(), .Side(.Contents))
+        let room = ((s.w - RAIL_W - (if r.finding { 700.0 } else { 540.0 })) / 8.6).to_u64()
+        v.col("name", ui.Box { pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.text("text", short(r.name, std.num.clamp(room, 6, 80)), l.t_strong) }
+        if !ready { return }
+        if r.finding {
+            input(mut v, l, "query", "search this document", r.query, fixed(200.0), { move t => .Query(move t) })
+            v.on_key(.Enter, ui.Mods {}, .NextHit(1))
+            v.on_key(.Enter, ui.Mods { shift: true }, .NextHit(-1))
+            v.text_box("found", found(r), fixed(92.0), .Hug, l.t_center)
+            v.describe_live_polite()
+            icon(mut v, l, "before", "chevron.up", "Previous match", false, !r.hits.is_empty(), .NextHit(-1))
+            icon(mut v, l, "after", "chevron.down", "Next match", false, !r.hits.is_empty(), .NextHit(1))
+        }
+        icon(mut v, l, "find", "magnifyingglass", "Search in the document", r.finding, true, .Find(!r.finding))
+        input(mut v, l, "page", "page", r.page_text, fixed(56.0), { move t => .PageText(move t) })
+        v.on_key(.Enter, ui.Mods {}, .PageGo)
+        v.text("of", "/ ${r.boxes.len()}", l.t_help)
+        icon(mut v, l, "out", "minus", "Zoom out", false, true, .Zoom(1.0 / 1.2))
+        v.text_box("zoom", "${(r.zoom * 100.0).round().to_u64()}%", fixed(44.0), .Hug, l.t_center)
+        icon(mut v, l, "in", "plus", "Zoom in", false, true, .Zoom(1.2))
+        icon(mut v, l, "wide", "arrow.left.and.right", "Fit the width", r.fit == 1, true, .Fit(1))
+        icon(mut v, l, "whole", "arrow.up.and.down", "Fit the whole page", r.fit == 2, true, .Fit(2))
+        icon(mut v, l, "single", "doc", "One page at a time", r.single, true, .Single)
+        icon(mut v, l, "full", "arrow.up.left.and.arrow.down.right", "Full screen", false, true, .Fullscreen)
+        icon(mut v, l, "panel", "sidebar.right", "Notes", r.panel, true, .Panel)
+    }
+}
+
+fn found(r: Reader) -> str {
+    if r.query.trim().is_empty() { return "" }
+    if !r.hits.is_empty() { return "${r.hit + 1} of ${r.hits.len()}${if r.searched < r.boxes.len() { "+" } else { "" }}" }
+    if r.searched < r.boxes.len() { "searching" } else { "not found" }
+}
+
+const TOOLS: [(Tool, str, str); 11] = [
+    (.Select, "cursorarrow", "Select"), (.Highlight, "highlighter", "Highlight text"), (.Underline, "underline", "Underline text"),
+    (.Strikeout, "strikethrough", "Strike through text"), (.Comment, "text.bubble", "Comment on text"), (.Pin, "note.text", "Sticky note"),
+    (.Text, "textformat", "Text box"), (.Ink, "pencil.tip", "Draw"), (.Rectangle, "rectangle", "Rectangle"), (.Ellipse, "circle", "Circle"),
+    (.Arrow, "arrow.up.right", "Arrow"),
+]
+
+fn tool_bar(mut v: ui.View<Msg>, l: Look, s: State) {
+    let r = s.r
+    v.row("tools", ui.Box { h: fixed(TOOLS_H - 1.0), gap: 2.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for i in 0..TOOLS.len() {
+            let (tool, symbol, name) = TOOLS[i]
+            icon(mut v, l, "tool$i", symbol, name, r.tool == tool, true, .Pick(tool))
+        }
+        v.spacer("gap", fixed(10.0), fixed(1.0))
+        swatches(mut v, l, "colors", r.color, { move hex => .Ink(move hex) })
+        if r.tool == .Ink || r.tool == .Rectangle || r.tool == .Ellipse || r.tool == .Arrow {
+            v.spacer("gap2", fixed(10.0), fixed(1.0))
+            for (w, name) in PENS { width_button(mut v, l, "pen$name", name, w, r.width == w, .Pen(w)) }
+        }
+        v.space()
+        icon(mut v, l, "undo", "arrow.uturn.backward", "Undo", false, !r.past.is_empty(), .Undo)
+        icon(mut v, l, "redo", "arrow.uturn.forward", "Redo", false, !r.future.is_empty(), .Redo)
+    }
+}
+
+const PENS: [(f64, str); 3] = [(1.0, "Thin"), (2.0, "Medium"), (5.0, "Thick")]
+
+fn width_button(mut v: ui.View<Msg>, l: Look, key: str, name: str, w: f64, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { l.red } else { ui.Color.clear() }), hover_bg: .Some(if on { l.red } else { l.press }) })
+    let bar = v.style(ui.Style { bg: .Some(if on { l.on_red } else { l.soft }) })
+    v.col(key, ui.Box { style: st, w: fixed(32.0), h: fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label("$name line${if on { ", on" } else { "" }}")
+        v.rect("bar", ui.Box { style: bar, w: fixed(16.0), h: fixed(w.to_f32()) })
+    }
+}
+
+fn password(mut v: ui.View<Msg>, l: Look, s: State) {
+    v.col("locked", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("form", ui.Box { w: fixed(420.0), gap: 14.0 }) { mut v =>
+            v.text("title", "This PDF needs a password", l.t_heading)
+            say(mut v, "help", "The password is used once to open the file on this Mac. Papercut does not keep it.", l.t_help)
+            input(mut v, l, "word", "password", s.r.password, .Fill, { move t => .Password(move t) })
+            v.on_key(.Enter, ui.Mods {}, .Unlock)
+            if s.r.wrong_password { v.text("wrong", "That password does not open it.", l.t_red) }
+            v.row("acts", ui.Box { gap: 10.0 }) { mut v =>
+                button(mut v, l, "open", "Open", .Primary, !s.r.password.is_empty(), .Unlock)
+                button(mut v, l, "leave", "Back", .Plain, true, .Go(.Home))
+            }
+        }
+    }
+}
+
+fn thumbs(mut v: ui.View<Msg>, l: Look, s: State) {
+    let r = s.r
+    v.stack("thumbs", ui.Box { w: fixed(THUMBS_W), h: .Fill }) { mut v =>
+        let at = r.thumbs.shown()
+        v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..std.num.min(at.end, r.boxes.len()) {
+                let on = r.page == i
+                let st = v.style(ui.Style { bg: .Some(if on { l.press } else { ui.Color.clear() }), hover_bg: .Some(l.press) })
+                v.col_ix(i, ui.Box { style: st, h: fixed(THUMB_ROW), align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+                    v.on_click(.GoPage(i))
+                    v.describe_click_label("Page ${i + 1}")
+                    let (w, h) = thumb_size(r.boxes[i], 0, 138.0)
+                    let paper = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), border_w: 1.0, border: .Some(if on { l.red } else { l.line }) })
+                    v.image_styled("page", ui.Size { w: w.to_f32(), h: h.to_f32() }, s.picture_of(r.handle, i, 0, false), paper)
+                    v.text("n", "${i + 1}", if on { l.t_strong } else { l.t_help })
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.ThumbScroll(dy)), _ => .Pass } }
+    upright(mut v, l, "thumbs_line")
+}
+
+fn contents(mut v: ui.View<Msg>, l: Look, s: State) {
+    let r = s.r
+    v.scroll("outline", ui.Box { w: fixed(THUMBS_W - 1.0), h: .Fill, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        for i in 0..std.num.min(r.outline.len(), 1500) {
+            let b = r.outline[i].clone()
+            let st = v.style(ui.Style { hover_bg: .Some(l.press), pad: ui.Insets { left: 12.0 + 12.0 * std.num.min(b.depth, 6).to_f32(), right: 8.0, top: 5.0, bottom: 5.0 } })
+            v.col_ix(i, ui.Box { style: st }) { mut v =>
+                if b.page is .Some(p) { v.on_click(.GoPage(p)) }
+                say(mut v, "title", b.title, if b.page == .Some(r.page) { l.t_red } else { l.t_soft })
+            }
+        }
+    }
+    upright(mut v, l, "contents_line")
+}
+
+fn pages(mut v: ui.View<Msg>, l: Look, s: State) {
+    let r = s.r
+    let (_, tall) = r.room(s.w, s.h)
+    let desk = v.style(ui.Style { bg: .Some(l.desk), clip_children: true })
+    v.stack("pages", ui.Box { style: desk, h: .Fill }) { mut v =>
+        let at = r.list.shown()
+        v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+            for i in at.first..std.num.min(at.end, r.boxes.len()) {
+                v.row_ix(i, ui.Box { h: fixed(r.row(i)), justify: .Center, align: .Center }) { mut v =>
+                    if !r.single || i == r.page { sheet(mut v, l, s, i) }
+                }
+            }
+        }
+        // How far in the reader is, which can be dragged.
+        let all = r.top_of(r.boxes.len())
+        if all > tall {
+            let knob = std.num.max(tall * tall / all, 28.0)
+            let y = (r.list.offset().to_f32() / 64.0) / std.num.max(all - tall, 1.0) * (tall - knob)
+            v.row("slide", ui.Box { h: .Fill, justify: .End }) { mut v =>
+                v.stack("strip", ui.Box { w: fixed(12.0), h: .Fill }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(3.0, y, 6.0, knob), fill: l.faint.with_alpha(0.75) })
+                    v.spacer("space", .Fill, .Fill)
+                }
+                let held = r.drag == .Slide
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e =>
+                    let share = (e.y / std.num.max(e.rect.h, 1.0)).to_f64()
+                    match e.kind {
+                        .Down { button: .Left, .. } => .Send(.Slide { share, held: true }),
+                        .Move => if held { .Send(.Slide { share, held: true }) } else { .Pass },
+                        .Up { .. } | .Cancel => .Send(.Slide { share, held: false }),
+                        _ => .Pass,
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        match e.kind { .Wheel { dx, dy, .. } => .Send(if e.mods.cmd || e.mods.ctrl { .ZoomAt { dy } } else { .Scroll { dx, dy } }), _ => .Pass }
+    }
+}
+
+/// One page: its picture, and over it matches, the selection and whatever is being drawn.
+fn sheet(mut v: ui.View<Msg>, l: Look, s: State, i: u64) {
+    let r = s.r
+    let (w, h) = s.page_size(i)
+    let size = ui.Size { w: w.to_f32(), h: h.to_f32() }
+    let paper = v.style(ui.Style { bg: .Some(if s.settings.dim_pages { ui.Color.srgb(40, 38, 36, 1.0) } else { ui.Color.srgb(255, 255, 255, 1.0) }), clip_children: true })
+    let busy = r.drag != .None && r.drag != .Slide
+    v.stack("sheet", ui.Box { style: paper, w: fixed(size.w), h: fixed(size.h) }) { mut v =>
+        v.image("page", size, s.picture_of(r.handle, i, 0, true))
+        v.describe_image("Page ${i + 1}")
+        v.stack("marks", ui.Box { h: .Fill }) { mut v =>
+            for k in 0..r.hits.len() {
+                if r.hits[k].page != i { continue }
+                let on = k == r.hit
+                for line in r.hits[k].lines { let _ = v.paint_rect(ui.PaintRect { at: r.on_screen(i, line), fill: if on { l.red.with_alpha(0.45) } else { ui.Color.srgb(255, 170, 0, 0.38) } }) }
+            }
+            if r.selection is .Some(sel) { if sel.page == i {
+                for line in sel.lines { let _ = v.paint_rect(ui.PaintRect { at: r.on_screen(i, line), fill: ui.Color.srgb(229, 52, 43, 0.28) }) }
+            } }
+            if r.note_at(r.chosen) is .Some(n) { if r.notes[n].page == i && r.notes[n].rect.len() == 4 {
+                let box = r.on_screen(i, r.notes[n].rect).inset(-3.0)
+                let moved = box
+                if r.drag is .Move { .. } {
+                    let a = r.boxes[i].to_view(0.0, 0.0)
+                    let b = r.boxes[i].to_view(r.shift.x, r.shift.y)
+                    moved = box.offset(((b.0 - a.0) * r.zoom).to_f32(), ((b.1 - a.1) * r.zoom).to_f32())
+                }
+                let _ = v.paint_rect(ui.PaintRect { at: moved, fill: ui.Color.clear(), border_w: 1.5, border_color: l.red })
+            } }
+            v.spacer("space", .Fill, .Fill)
+        }
+        if r.drag == (.Draw { page: i }) && r.stroke.len() >= 4 { live(mut v, r, i, size) }
+        if r.selection is .Some(sel) { if sel.page == i && !busy { bubble(mut v, l, r, sel, size) } }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e =>
+        let (x, y) = (e.x.to_f64(), e.y.to_f64())
+        match e.kind {
+            .Down { button: .Left, clicks } => .Send(.Press { page: i, x, y, clicks }),
+            .Move => if busy { .Send(.Pull { page: i, x, y }) } else { .Pass },
+            .Up { button: .Left } => if busy { .Send(.Release { page: i, x, y }) } else { .Pass },
+            .Cancel => .Send(.Cancel),
+            _ => .Pass,
+        }
+    }
+}
+
+/// A PDF rectangle, in points from the top left of the page's visible part.
+fn Reader.on_screen(r: Reader, page: u64, rect: Vec<f64>) -> ui.Rect {
+    let b = r.boxes[page].rect_to_view(rect.view_of())
+    let z = r.zoom
+    ui.Rect.new((b[0] * z - r.pan_on(page)).to_f32(), (b[1] * z).to_f32(), ((b[2] - b[0]) * z).to_f32(), ((b[3] - b[1]) * z).to_f32())
+}
+
+/// What is being drawn, before it becomes a note.
+fn live(mut v: ui.View<Msg>, r: Reader, i: u64, size: ui.Size) {
+    let points: Vec<ui.canvas.Pt> = []
+    let k: u64 = 0
+    while k + 1 < r.stroke.len() {
+        let (x, y) = r.boxes[i].to_view(r.stroke[k], r.stroke[k + 1])
+        points.push(ui.canvas.Pt.new((x * r.zoom - r.pan_on(i)).to_f32(), (y * r.zoom).to_f32()))
+        k += 2
+    }
+    let pen = ui.canvas.StrokeStyle { width: std.num.max((r.width * r.zoom).to_f32(), 1.0), ink: color_of(r.color) }
+    let tool = r.tool
+    v.canvas_static("live", size) { mut c =>
+        let (a, b) = (points[0], points[points.len() - 1])
+        match tool {
+            .Ink => {
+                // The canvas holds 256 lines; a longer stroke is thinned while it is being drawn.
+                let step = points.len() / 250 + 1
+                let j: u64 = 0
+                while j + 1 < points.len() {
+                    let next = std.num.min(j + step, points.len() - 1)
+                    c.line(points[j], points[next], pen)
+                    j = next
+                }
+            }
+            .Ellipse => {
+                let mid = ui.canvas.Pt.mid(a, b)
+                let (rx, ry) = ((b.x - a.x).abs() / 2.0, (b.y - a.y).abs() / 2.0)
+                let was = ui.canvas.Pt.new(mid.x + rx, mid.y)
+                for t in 1..49u64 {
+                    let turn = t.to_f32() / 48.0 * 6.2831853
+                    let now = ui.canvas.Pt.new(mid.x + rx * turn.cos(), mid.y + ry * turn.sin())
+                    c.line(was, now, pen)
+                    was = now
+                }
+            }
+            .Arrow => {
+                c.line(a, b, pen)
+                let angle = std.f32.atan2(b.y - a.y, b.x - a.x)
+                let head = 6.0 + pen.width * 2.5
+                for side in [2.6f32, -2.6f32] { c.line(b, ui.canvas.Pt.new(b.x + head * (angle + side).cos(), b.y + head * (angle + side).sin()), pen) }
+            }
+            _ => {
+                let (p, q) = (ui.canvas.Pt.new(b.x, a.y), ui.canvas.Pt.new(a.x, b.y))
+                let line = if tool == .Text { ui.canvas.StrokeStyle { width: 1.0, ink: pen.ink } } else { pen }
+                c.line(a, p, line); c.line(p, b, line); c.line(b, q, line); c.line(q, a, line)
+            }
+        }
+    }
+}
+
+/// What can be done with selected text, floating by it.
+fn bubble(mut v: ui.View<Msg>, l: Look, r: Reader, sel: Selection, size: ui.Size) {
+    let last = r.on_screen(sel.page, sel.lines[sel.lines.len() - 1])
+    let first = r.on_screen(sel.page, sel.lines[0])
+    let below = last.bottom() + 8.0
+    let y = if below + 40.0 < size.h { below } else { std.num.max(first.y - 48.0, 4.0) }
+    let x = std.num.clamp(last.x, 4.0, std.num.max(size.w - 200.0, 4.0))
+    v.col("bubble", ui.Box { pad: ui.Insets { left: x, top: y } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(l.raise), border_w: 1.0, border: .Some(l.line_strong), pad: ui.Insets.all(3.0), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
+        v.row("acts", ui.Box { style: st, w: .Hug, gap: 2.0 }) { mut v =>
+            icon(mut v, l, "highlight", "highlighter", "Highlight", false, true, .Mark("highlight"))
+            icon(mut v, l, "underline", "underline", "Underline", false, true, .Mark("underline"))
+            icon(mut v, l, "strike", "strikethrough", "Strike through", false, true, .Mark("strikeout"))
+            icon(mut v, l, "comment", "text.bubble", "Comment", false, true, .Mark("comment"))
+            icon(mut v, l, "copy", "doc.on.doc", "Copy", false, true, .CopyText)
+        }
+    }
+}
+
+// The notes panel
+
+const KINDS: [str; 10] = ["highlight", "underline", "strikeout", "comment", "note", "text", "ink", "rectangle", "ellipse", "arrow"]
+
+fn panel(mut v: ui.View<Msg>, l: Look, s: State) {
+    let r = s.r
+    upright(mut v, l, "panel_line")
+    v.col("panel", ui.Box { w: fixed(PANEL_W - 1.0), h: .Fill }) { mut v =>
+        v.row("head", ui.Box { gap: 2.0, align: .Center, pad: ui.Insets { left: 14.0, right: 8.0, top: 7.0, bottom: 7.0 } }) { mut v =>
+            v.col("words", ui.Box {}) { mut v => v.text("title", if r.notes.is_empty() { "Notes" } else { "Notes, ${r.notes.len()}" }, l.t_heading) }
+            icon(mut v, l, "before", "chevron.up", "Previous note", false, !r.rows.is_empty(), .NextNote(-1))
+            icon(mut v, l, "after", "chevron.down", "Next note", false, !r.rows.is_empty(), .NextNote(1))
+            icon(mut v, l, "fold", "rectangle.compress.vertical", "Fold or unfold every thread", !r.closed.is_empty(), !r.rows.is_empty(), .FoldAll)
+            icon(mut v, l, "filter", "line.3.horizontal.decrease", "Filter notes", r.filtering, true, .Filter)
+            icon(mut v, l, "more", "ellipsis", "Save and import notes", s.menu == "notes", true, .Menu("notes"))
+        }
+        rule(mut v, l, "head_line")
+        if !r.notes_ok { v.col("unsaved", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => warning(mut v, l, "text", "Your latest notes are not on disk.") } }
+        if s.menu == "notes" {
+            v.col("menu", ui.Box { pad: ui.Insets.xy(6.0, 6.0), align: .Start }) { mut v =>
+                button(mut v, l, "pdf", "Save annotated PDF", .Quiet, !r.notes.is_empty(), .SaveAnnotated)
+                button(mut v, l, "export", "Export notes file", .Quiet, !r.notes.is_empty(), .ExportNotes)
+                button(mut v, l, "text", "Export as text", .Quiet, !r.notes.is_empty(), .ExportText)
+                button(mut v, l, "import", "Import a notes file", .Quiet, true, .ImportNotes)
+            }
+            rule(mut v, l, "menu_line")
+        }
+        if r.filtering { filters(mut v, l, r); rule(mut v, l, "filter_line") }
+        v.scroll("notes", ui.Box { h: .Fill }) { mut v =>
+            if r.rows.is_empty() {
+                v.col("none", ui.Box { pad: ui.Insets.all(14.0) }) { mut v => say(mut v, "text", if r.notes.is_empty() { "Select text on the page to highlight or comment on it, or pick a tool above the page." } else { "No note matches the filter." }, l.t_help) }
+            }
+            for i in 0..std.num.min(r.rows.len(), r.shown_notes) { note_row(mut v, l, s, r.rows[i]) }
+            if r.rows.len() > r.shown_notes { button(mut v, l, "more_notes", "Show more", .Quiet, true, .MoreNotes) }
+        }
+    }
+}
+
+fn filters(mut v: ui.View<Msg>, l: Look, r: Reader) {
+    v.col("filters", ui.Box { gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        input(mut v, l, "words", "words in notes", r.only_text, .Fill, { move t => .OnlyText(move t) })
+        for half in 0..4u64 {
+            v.row_ix(half, ui.Box { gap: 14.0 }) { mut v =>
+                for k in half * 3..std.num.min(half * 3 + 3, KINDS.len()) {
+                    let kind = KINDS[k]
+                    let on = r.only_kind == kind
+                    v.col_ix(k, ui.Box { w: .Hug }) { mut v =>
+                        v.on_click(.OnlyKind(kind.clone()))
+                        v.describe_click_label("Only ${kind_label(kind)}${if on { ", on" } else { "" }}")
+                        v.text("name", kind_label(kind).lower(), if on { l.t_red } else { l.t_help })
+                    }
+                }
+            }
+        }
+        swatches(mut v, l, "color", r.only_color, { move hex => .OnlyColor(move hex) })
+    }
+}
+
+fn note_row(mut v: ui.View<Msg>, l: Look, s: State, row: NoteRow) {
+    let r = s.r
+    let n = r.notes[row.at].clone()
+    let on = r.chosen == n.id
+    let st = v.style(ui.Style { bg: .Some(if on { l.raise } else { ui.Color.clear() }), hover_bg: .Some(l.raise), pad: ui.Insets { left: 12.0 + 14.0 * std.num.min(row.depth, 8).to_f32(), right: 10.0, top: 9.0, bottom: 9.0 } })
+    v.col(n.id, ui.Box { style: st, gap: 5.0 }) { mut v =>
+        if !on { v.on_click(.ChooseNote(n.id.clone())) }
+        v.row("facts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let dot = v.style(ui.Style { bg: .Some(color_of(n.color)) })
+            v.rect("dot", ui.Box { style: dot, w: fixed(9.0), h: fixed(9.0) })
+            v.text_box("kind", if row.depth == 0 { "${kind_label(n.kind)}, page ${n.page + 1}" } else { "Reply" }, .Fill, .Hug, l.t_help)
+            if row.replies > 0 {
+                let shut = r.closed.contains(n.id)
+                v.col("fold", ui.Box { w: .Hug }) { mut v =>
+                    v.on_click(.Fold(n.id.clone()))
+                    v.describe_click_label(if shut { "Show replies" } else { "Hide replies" })
+                    v.text("text", "${if shut { "▸" } else { "▾" }} ${row.replies}", l.t_help)
+                }
+            }
+        }
+        if !n.selected_text.is_empty() { say(mut v, "quote", "“${start_of(n.selected_text, if on { 600 } else { 160 })}”", l.t_soft) }
+        if !on { if !n.content.is_empty() { say(mut v, "text", n.content, l.t_body) }; return }
+        let lines = n.content.split("\n")
+        for k in 0..lines.len() {
+            input(mut v, l, "line$k", if lines.len() == 1 { "write a note" } else { "" }, lines[k], .Fill, { move t => .NoteLine { at: k, text: move t } })
+            v.on_key(.Enter, ui.Mods {}, .NoteBreak(k))
+            if lines[k].is_empty() && k > 0 { v.on_key(.Backspace, ui.Mods {}, .NoteJoin(k)) }
+        }
+        swatches(mut v, l, "color", n.color, { move hex => .Recolor(move hex) })
+        if !n.quads.is_empty() {
+            v.row("kinds", ui.Box { gap: 2.0 }) { mut v =>
+                for (kind, symbol) in [("highlight", "highlighter"), ("underline", "underline"), ("strikeout", "strikethrough"), ("comment", "text.bubble")] { icon(mut v, l, kind, symbol, "Make it a ${kind_label(kind).lower()}", n.kind == kind, true, .Rekind(kind.clone())) }
+            }
+        }
+        if n.kind == "ink" || n.kind == "rectangle" || n.kind == "ellipse" || n.kind == "arrow" {
+            v.row("widths", ui.Box { gap: 2.0 }) { mut v =>
+                for (w, name) in PENS { width_button(mut v, l, "pen$name", name, w, n.width == w, .Rewidth(w)) }
+            }
+        }
+        v.row("acts", ui.Box { gap: 4.0 }) { mut v =>
+            button(mut v, l, "reply", "Add a reply", .Plain, r.depth(n.id) < s.settings.note_depth, .Reply(n.id.clone()))
+            button(mut v, l, "delete", "Delete", .Quiet, true, .DeleteChosen)
+        }
+    }
+    rule(mut v, l, "below_${n.id}")
+}
+
+fn shortcuts(mut v: ui.View<Msg>, s: State) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let step = s.r.tall * 0.9
+    v.key(.Right, none, .Turn(1))
+    v.key(.Left, none, .Turn(-1))
+    v.key(.Down, none, .Scroll { dx: 0.0, dy: 60.0 })
+    v.key(.Up, none, .Scroll { dx: 0.0, dy: -60.0 })
+    v.key(.PageDown, none, .Scroll { dx: 0.0, dy: step })
+    v.key(.PageUp, none, .Scroll { dx: 0.0, dy: -step })
+    v.key(.Space, none, .Scroll { dx: 0.0, dy: step })
+    v.key(.Space, ui.Mods { shift: true }, .Scroll { dx: 0.0, dy: -step })
+    v.key(.Home, none, .GoPage(0))
+    v.key(.End, none, .GoPage(s.r.boxes.len() - 1))
+    v.key(.Backspace, none, .DeleteChosen)
+    v.key(.Delete, none, .DeleteChosen)
+    v.key(.Char { ch: 'z' }, cmd, .Undo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(.Char { ch: 'c' }, cmd, .CopyText)
+    v.key(.Char { ch: 'f' }, cmd, .Find(true))
+    v.key(.Char { ch: 'g' }, cmd, .NextHit(1))
+    v.key(.Char { ch: '=' }, none, .Zoom(1.2))
+    v.key(.Char { ch: '=' }, cmd, .Zoom(1.2))
+    v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .Zoom(1.2))
+    v.key(.Char { ch: '-' }, none, .Zoom(1.0 / 1.2))
+    v.key(.Char { ch: '-' }, cmd, .Zoom(1.0 / 1.2))
+    v.key(.Char { ch: '0' }, none, .Fit(1))
+    v.key(.Char { ch: '0' }, cmd, .Fit(1))
+    v.key(.Char { ch: 'f' }, none, .Fullscreen)
+    v.key(.Char { ch: 'h' }, none, .Pick(.Highlight))
+    v.key(.Char { ch: 'u' }, none, .Pick(.Underline))
+    v.key(.Char { ch: 's' }, none, .Pick(.Strikeout))
+    v.key(.Char { ch: 'c' }, none, .Pick(.Comment))
+    v.key(.Char { ch: 'n' }, none, .Pick(.Pin))
+    v.key(.Char { ch: 'd' }, none, .Pick(.Ink))
+    v.key(.Char { ch: '[' }, none, .NextNote(-1))
+    v.key(.Char { ch: ']' }, none, .NextNote(1))
+}

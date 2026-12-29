@@ -1,0 +1,81 @@
+/// Papercut for macOS. Runs the window and hands work to `tasks.blood` between frames.
+namespace papercut_mac
+
+@derive(Copy, Eq)
+pub enum Win { Main }
+
+/// The fonts, from the app's own resources, or from the web app's packages when run from source.
+pub fn font_files() -> Vec<(u8, str, u8, str)> {
+    [
+        (FACE_TEXT, "IBM Plex Mono", ui.FACE_REGULAR, "ibm-plex-mono-latin-400-normal.woff2"),
+        (FACE_MEDIUM, "IBMPlexMono-Medium", ui.FACE_MEDIUM, "ibm-plex-mono-latin-500-normal.woff2"),
+        (FACE_STRONG, "IBMPlexMono-SemiBold", ui.FACE_SEMIBOLD, "ibm-plex-mono-latin-600-normal.woff2"),
+        (FACE_TITLE, "Anton", ui.FACE_REGULAR, "anton-latin-400-normal.woff2"),
+    ]
+}
+
+pub fn load_fonts() needs { Kit, std.sys.Env } {
+    let dir = std.sys.Env.var_non_empty("PAPERCUT_FONTS") ?? "${ask({ mut out => Kit.resources(mut out) })}/fonts"
+    for (_, _, _, file) in font_files() { let _ = Kit.font(std.bytes.of_str("$dir/$file").view_of()) }
+}
+
+/// Everything ready to show: the saved library and settings.
+pub fn begin(seed: u64) -> (State, Bench) needs { Kit, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let s = State.new(seed)
+    let b = Bench { dir: home_dir() }
+    load(mut s, b.dir)
+    s.system_dark = Kit.dark() != 0
+    s.now = clock_text()
+    (move s, move b)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Kit, ui.desktop.Host.Live, std.sys.Host } {
+        load_fonts()
+        let (s, b) = begin(random_seed())
+        let args = std.os.args()
+        // Finder passes files by event; a terminal passes them as arguments.
+        let given: Vec<str> = []
+        for a in args { if !a.starts_with("-") { given.push(a.clone()) } }
+        if !given.is_empty() { s.todo.push(.Take(move given)) }
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        for (face, family, weight, _) in font_files() { r.font(face, family, weight) }
+        let inbox = Kit.inbox_open()
+        while r.next(mut s, { s, mut sh => shell(s, mut sh, inbox) }, { _, s, mut v => draw(s, mut v) }, on) {
+            s.now = clock_text()
+            Kit.accept_drops()
+            let arrived = ask({ mut out => Kit.inbox(mut out) })
+            if !arrived.is_empty() { s.todo.push(.Take(arrived.split("\n"))) }
+            let dark = Kit.dark() != 0
+            let changed = dark != s.system_dark
+            s.system_dark = dark
+            let notice = s.notice.clone()
+            if run_tasks(mut s, mut b) { changed = true }
+            let busy = work(mut s, mut b)
+            tidy(mut s, mut b)
+            let drew = false
+            let _ = r.with_window(.Main) { mut win => drew = draw_one(mut win, mut s) }
+            if changed || busy || drew || notice != s.notice || !s.todo.is_empty() { r.invalidate_all() }
+            if busy || drew || !s.todo.is_empty() { r.wake_now() }
+        }
+        finish(mut s, mut b)
+        0
+    }
+}
+
+priv fn random_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let raw = std.sys.Random.bytes(8) catch { _ => return std.sys.Clock.now() }
+    let n: u64 = 0
+    for b in raw { n = n << 8 | b.to_u64() }
+    n
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>, inbox: i32) {
+    let title = if s.route == .Reader && !s.r.name.is_empty() { "${s.r.name} — Papercut" } else { "Papercut" }
+    let kind: ui.app.WindowKind = .Standard { initial_size: ui.Size { w: 1180.0, h: 780.0 }, min: .Some(ui.Size { w: 820.0, h: 560.0 }) }
+    sh.window_with(.Main, title, ui.app.WindowSpec { kind, theme: if s.dark() { .Dark } else { .Light }, capacity: 4096 })
+    sh.on_change({ info => .Resized { w: info.w, h: info.h, scale: info.scale } })
+    if inbox >= 0 { sh.fd(inbox, .Arrived) }
+    if !s.notice.is_empty() || s.settings.theme == "system" { sh.every("tick", std.time.seconds(2), .Arrived) }
+}

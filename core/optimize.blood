@@ -1,0 +1,516 @@
+/// Lossless compression: rewrites a PDF smaller and reports everything that did not make it across.
+namespace papercut
+
+@derive(Copy, std.Json)
+pub struct OptimizeOptions {
+    /// Title, author, dates and the creating app.
+    pub drop_info: bool
+    pub drop_xmp: bool
+    pub drop_thumbnails: bool
+    /// Private data an editing app stored for itself.
+    pub drop_editor: bool
+}
+
+/// Why an object is being left out.
+@derive(Copy, Eq)
+priv enum Cause {
+    Unused,
+    Info,
+    Xmp,
+    Thumbnail,
+    Editor,
+}
+
+/// Streams at least this large get their old copy compared before being replaced.
+priv const MAX_DECODE: u64 = pdf.MAX_STREAM_DECODE
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Copying,
+    Done,
+}
+
+/// A compression in progress. Call `step` until it returns true.
+pub struct Optimizer {
+    priv data: Vec<u8>
+    priv doc: pdf.Doc
+    priv options: OptimizeOptions
+    priv copier: Copier
+    priv sink: Sink
+    priv next: u64
+    priv cause: Vec<Cause>
+    priv is_length: Vec<bool>
+    /// The apps that left private data behind.
+    priv editors: str
+    priv root: u32
+    priv info: u32
+    priv id: Option<pdf.ObjId>
+    priv stage: Stage
+    priv scratch: std.compress.deflate.CompressScratch
+    pub report: Report
+    /// Bytes of input dealt with so far, for a progress bar.
+    pub done: u64
+}
+
+/// Opens `data` for compression. With `dry` nothing is written; the report still lists what would go.
+pub fn Optimizer.open(move data: Vec<u8>, options: OptimizeOptions, dry: bool) -> Optimizer fails { pdf.Error } {
+    let view = data.view_of()
+    let doc = pdf.parse_doc(view)?
+    let pages = pdf.collect_pages(view, mut doc)?.len()
+    let .Some((root, _)) = doc.root_ref else { fail .InvalidTrailer }
+    let size = object_limit(view, mut doc)
+    let report = Report.new(view.len())
+    report.kept.pages = pages
+    let info: u32 = match doc.info_ref {
+        .Some((num, _)) => num,
+        .None => 0,
+    }
+    let id: Option<pdf.ObjId> = .None
+    if find_trailer(view, mut doc) is .Some(t) { id = lookup(view, mut doc, t.dict, "ID")? }
+    let copier = Copier.new(size)
+    let facts = study_streams(view, mut doc, size)?
+    let is_length = facts.is_length
+    copier.canon = facts.canon
+    let sink = Sink.new(doc.version.major, doc.version.minor, dry)
+    let o = Optimizer {
+        data: move data, doc: move doc, options, copier: move copier, sink: move sink, next: 0,
+        cause: Vec.filled(size + 1, .Unused), is_length: move is_length, editors: "", root, info, id, stage: .Copying,
+        scratch: std.compress.deflate.CompressScratch.new(), report: move report, done: 0,
+    }
+    o.describe_catalog()?
+    let _ = o.copier.number(mut o.sink, root)
+    if info != 0 {
+        if options.drop_info { o.drop_info()? } else { let _ = o.copier.number(mut o.sink, info) }
+    }
+    o
+}
+
+/// Works through objects until about `budget` input bytes are handled. True when finished.
+pub fn Optimizer.step(mut o: Optimizer, budget: u64) -> bool fails { pdf.Error } {
+    if o.stage is .Done { return true }
+    let stop = std.u64.saturating_add(o.done, budget)
+    while o.next < o.copier.queue.len() && o.done < stop {
+        let num = o.copier.queue[o.next]
+        o.next += 1
+        o.copy_object(num)?
+    }
+    if o.next < o.copier.queue.len() { return false }
+    o.list_leftovers()?
+    if !o.sink.dry { o.finish()? }
+    o.stage = .Done
+    true
+}
+
+pub fn Optimizer.take_output(mut o: Optimizer) -> Vec<u8> {
+    if o.sink.dry { return [] }
+    std.bytes.Bytes.into_vec(std.mem.replace(mut o.sink.out, std.bytes.Bytes.new()))
+}
+
+priv fn Optimizer.finish(mut o: Optimizer) fails { pdf.Error } {
+    o.report.repacked.objects_packed = o.copier.queue.len() - o.report.repacked.streams_total
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_str("/Root ${o.copier.place(o.copier.stand_in(o.root))} 0 R")
+    if o.info != 0 && !o.options.drop_info && o.copier.kept(o.info) {
+        trailer.push_str("/Info ${o.copier.place(o.copier.stand_in(o.info))} 0 R")
+    }
+    if o.id is .Some(id) {
+        trailer.push_str("/ID")
+        copy_value(o.data.view_of(), mut o.doc, id, mut o.copier, mut o.sink, mut trailer)?
+    }
+    o.sink.finish(trailer.view_of())
+    o.report.output_bytes = o.sink.out.len()
+}
+
+priv fn Optimizer.copy_object(mut o: Optimizer, num: u32) fails { pdf.Error } {
+    let data = o.data.view_of()
+    let id = pdf.get_obj(data, mut o.doc, num)?
+    let new = o.copier.place(num)
+    let skip = o.dropped_keys(id)?
+    o.count_kept(id)?
+    let body = std.bytes.Bytes.new()
+    let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(o.doc.arena, id) else {
+        if skip.is_empty() {
+            copy_value(data, mut o.doc, id, mut o.copier, mut o.sink, mut body)?
+        } else {
+            body.push_str("<<")
+            copy_entries(data, mut o.doc, id, skip.view_of(), mut o.copier, mut o.sink, mut body)?
+            body.push_str(">>")
+        }
+        o.done += body.len()
+        o.sink.put(new, body.view_of())
+        return
+    }
+    let raw = data[data_start..data_start + data_len]
+    o.report.repacked.streams_total += 1
+    o.done += data_len
+    skip.push("Length")
+    let packed: Option<Packed> = if o.sink.dry { .None } else { repack(data, mut o.doc, dict, raw, mut o.scratch)? }
+    let .Some(p) = packed else {
+        copy_entries(data, mut o.doc, id, skip.view_of(), mut o.copier, mut o.sink, mut body)?
+        o.sink.put_stream(new, body.view_of(), raw)
+        return
+    }
+    o.report.repacked.streams_recompressed += 1
+    o.report.repacked.stream_bytes_saved += data_len - p.body.len()
+    if p.new_filter {
+        for k in ["Filter", "DecodeParms", "DL"] { skip.push(k.clone()) }
+        body.push_str("/Filter/FlateDecode")
+    }
+    copy_entries(data, mut o.doc, id, skip.view_of(), mut o.copier, mut o.sink, mut body)?
+    o.sink.put_stream(new, body.view_of(), p.body.view_of())
+}
+
+priv struct Packed {
+    body: Vec<u8>
+    /// The filter entries must be replaced by plain Flate.
+    new_filter: bool
+}
+
+/// Filters whose output is exact, so decoding and packing again loses nothing.
+priv const EXACT: [str; 9] = [
+    "FlateDecode", "Fl", "LZWDecode", "LZW", "ASCIIHexDecode", "AHx", "ASCII85Decode", "A85", "RunLengthDecode",
+]
+
+/// A smaller encoding of the same bytes, or nothing when there is none to be had.
+priv fn repack(
+    data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, raw: [u8], mut scratch: std.compress.deflate.CompressScratch,
+) -> Option<Packed> fails { pdf.Error } {
+    if raw.len() == 0 { return .None }
+    // Data in another file is not ours to touch, and metadata stays readable by simple tools.
+    if lookup_raw(data, doc, dict, "F") is .Some(_) { return .None }
+    if has_name(data, mut doc, dict, "Type", "Metadata")? { return .None }
+    let filter = lookup(data, mut doc, dict, "Filter")?
+    let names: Vec<pdf.ObjId> = match filter {
+        .None => [],
+        .Some(f) => if pdf.arena_get(doc.arena, f) is .Array { .. } { elements(doc, f) } else { [f] },
+    }
+    for n in names {
+        let ok = false
+        for e in EXACT { if is_name(data, doc, n, e) { ok = true } }
+        if !ok { return .None }
+    }
+    // A single Flate stream keeps its predictor; only the outer coding is redone.
+    let single = names.len() == 1 && (is_name(data, doc, names[0], "FlateDecode") || is_name(data, doc, names[0], "Fl"))
+    let limits = std.compress.deflate.Options { max_out: MAX_DECODE, ..std.compress.deflate.Options.default() }
+    let plain: Vec<u8> = if names.is_empty() {
+        let copy: Vec<u8> = Vec.with_capacity(raw.len())
+        copy.push_bytes(raw)
+        copy
+    } else if single {
+        std.compress.deflate.inflate_zlib(raw, limits) catch { _ => return .None }
+    } else {
+        pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, MAX_DECODE) catch { _ => return .None }
+    }
+    let body: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(plain.view_of(), 9, mut scratch, mut body)
+    // The replaced filter entry costs a few bytes too.
+    if body.len() + 24 >= raw.len() { return .None }
+    let back = std.compress.deflate.inflate_zlib(body.view_of(), limits) catch { _ => return .None }
+    if !std.bytes.eq(back.view_of(), plain.view_of()) { return .None }
+    .Some(Packed { body: move body, new_filter: !single })
+}
+
+/// The keys of this object the options say to leave out, recording what goes with each.
+priv fn Optimizer.dropped_keys(mut o: Optimizer, id: pdf.ObjId) -> Vec<str> fails { pdf.Error } {
+    let skip: Vec<str> = []
+    let data = o.data.view_of()
+    let shape = pdf.arena_get(o.doc.arena, id)
+    if !(shape is .Dict { .. }) && !(shape is .Stream { .. }) { return skip }
+    if o.options.drop_xmp && lookup(data, mut o.doc, id, "Metadata")? is .Some(m) {
+        if has_name(data, mut o.doc, m, "Type", "Metadata")? {
+            o.drop_value(id, "Metadata", .Xmp, "XMP metadata")?
+            skip.push("Metadata")
+        }
+    }
+    if o.options.drop_thumbnails && has_name(data, mut o.doc, id, "Type", "Page")? && lookup(data, mut o.doc, id, "Thumb")? is .Some(_) {
+        o.drop_value(id, "Thumb", .Thumbnail, "Page thumbnail")?
+        skip.push("Thumb")
+    }
+    if o.options.drop_editor && lookup(data, mut o.doc, id, "PieceInfo")? is .Some(piece) {
+        let apps: Vec<str> = []
+        for e in entries(o.doc, piece) { apps.push(key_text(data, o.doc, e.key)) }
+        o.editors = std.text.join(apps, ", ")
+        o.drop_value(id, "PieceInfo", .Editor, "Private editing data")?
+        skip.push("PieceInfo")
+    }
+    skip
+}
+
+/// Records one dropped entry, and marks what it leads to so the leftovers are explained.
+priv fn Optimizer.drop_value(mut o: Optimizer, owner: pdf.ObjId, key: str, cause: Cause, label: str) fails { pdf.Error } {
+    let data = o.data.view_of()
+    let .Some(raw) = lookup_raw(data, o.doc, owner, key) else { return }
+    if pdf.arena_get(o.doc.arena, raw) is .Ref { num, .. } {
+        o.mark(num, cause)?
+        return
+    }
+    let written = as_written(data, mut o.doc, raw)?
+    let detail = if cause is .Editor { o.editors.clone() } else { "" }
+    o.report.removed.push(Item { kind: kind_of(cause), label: label.clone(), detail, bytes: written.len(), object: 0 })
+    o.mark_below(raw, cause)?
+}
+
+priv fn Optimizer.mark(mut o: Optimizer, num: u32, cause: Cause) fails { pdf.Error } {
+    if num.to_u64() >= o.cause.len() || !(o.cause[num.to_u64()] is .Unused) { return }
+    o.cause[num.to_u64()] = cause
+    let id = pdf.get_obj(o.data.view_of(), mut o.doc, num)?
+    o.mark_below(id, cause)?
+}
+
+/// Marks objects reached only through a dropped entry. Anything a page also uses is copied regardless.
+priv fn Optimizer.mark_below(mut o: Optimizer, from: pdf.ObjId, cause: Cause) fails { pdf.Error } {
+    let todo: Vec<pdf.ObjId> = [from]
+    while (try todo.pop()).ok() is .Some(id) {
+        match pdf.arena_get(o.doc.arena, id) {
+            .Array { .. } => for e in elements(o.doc, id) { todo.push(e) },
+            .Dict { .. } | .Stream { .. } => for e in entries(o.doc, id) { todo.push(e.val) },
+            .Ref { num, .. } => {
+                let n = num.to_u64()
+                if n < o.cause.len() && o.cause[n] is .Unused {
+                    o.cause[n] = cause
+                    todo.push(pdf.get_obj(o.data.view_of(), mut o.doc, num)?)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The two properties whose names in the file are not plain words.
+priv fn property_label(key: str) -> str {
+    match key {
+        "CreationDate" => "Created",
+        "ModDate" => "Last changed",
+        _ => key.clone(),
+    }
+}
+
+priv fn kind_of(cause: Cause) -> str {
+    match cause {
+        .Unused => "leftover",
+        .Info => "info",
+        .Xmp => "xmp",
+        .Thumbnail => "thumbnail",
+        .Editor => "editor",
+    }
+}
+
+/// Lists each document property that goes, then the dictionary that held them.
+priv fn Optimizer.drop_info(mut o: Optimizer) fails { pdf.Error } {
+    let data = o.data.view_of()
+    let id = pdf.get_obj(data, mut o.doc, o.info)?
+    for e in entries(o.doc, id) {
+        let val = pdf.resolve_obj(data, mut o.doc, e.val)?
+        let detail = if text_bytes(data, o.doc, val) is .Some(raw) { decode_text(raw.view_of()) } else { "" }
+        let bytes = o.size_of(val)?
+        o.report.removed.push(Item { kind: "info", label: property_label(key_text(data, o.doc, e.key)), detail, bytes, object: o.info.to_u64() })
+    }
+    o.mark(o.info, .Info)?
+}
+
+/// Every object that was not copied, with a reason: nothing leaves the file unmentioned.
+priv fn Optimizer.list_leftovers(mut o: Optimizer) fails { pdf.Error } {
+    let data = o.data.view_of()
+    for n in 1..o.copier.map.len() {
+        let num = n.to_u32()
+        if o.copier.map[n] != 0 { continue }
+        let stand_in = o.copier.stand_in(num)
+        let id = pdf.get_obj(data, mut o.doc, num) catch { _ => {
+            o.report.removed.push(Item { kind: "leftover", label: "Unreadable object", detail: "", bytes: 0, object: n })
+            continue
+        } }
+        let shape = pdf.arena_get(o.doc.arena, id)
+        if shape is .Null { continue }
+        let bytes = o.size_of(id)?
+        if stand_in != num && o.copier.kept(stand_in) {
+            o.report.repacked.duplicates_merged += 1
+            o.report.repacked.duplicate_bytes_saved += bytes
+            continue
+        }
+        // Containers and indexes are rebuilt, not lost.
+        if shape is .Stream { .. } && (has_name(data, mut o.doc, id, "Type", "ObjStm")? || has_name(data, mut o.doc, id, "Type", "XRef")?) { continue }
+        // A stream's length is now written inside the stream.
+        if o.is_length[n] && shape is .Int(_) { continue }
+        if o.cause[n] is .Info && num == o.info { continue }
+        let what = describe(data, mut o.doc, id)?
+        let kind = if what == "Fast web view data" { "web_view" } else { kind_of(o.cause[n]) }
+        let detail = if o.cause[n] is .Editor { o.editors.clone() } else { "" }
+        let label = match o.cause[n] {
+            .Thumbnail => "Page thumbnail",
+            .Editor => "Private editing data",
+            _ => what,
+        }
+        o.report.removed.push(Item { kind, label, detail, bytes, object: n })
+    }
+    o.list_old_versions()
+}
+
+priv fn Optimizer.size_of(mut o: Optimizer, id: pdf.ObjId) -> u64 fails { pdf.Error } {
+    let data = o.data.view_of()
+    let dict = as_written(data, mut o.doc, id)?.len()
+    if pdf.arena_get(o.doc.arena, id) is .Stream { data_len, .. } { dict + data_len } else { dict }
+}
+
+/// A plain name for an object, from what it says about itself.
+pub fn describe(data: [u8], mut doc: pdf.Doc, id: pdf.ObjId) -> str fails { pdf.Error } {
+    let shape = pdf.arena_get(doc.arena, id)
+    let is_stream = shape is .Stream { .. }
+    if !is_stream && !(shape is .Dict { .. }) { return "Unidentified object" }
+    if lookup(data, mut doc, id, "Linearized")? is .Some(_) { return "Fast web view data" }
+    let kind = ""
+    if lookup(data, mut doc, id, "Type")? is .Some(t) && text_bytes(data, doc, t) is .Some(b) { kind = decode_text(b.view_of()) }
+    let sub = ""
+    if lookup(data, mut doc, id, "Subtype")? is .Some(t) && text_bytes(data, doc, t) is .Some(b) { sub = decode_text(b.view_of()) }
+    if sub == "Image" {
+        let w = lookup_int(data, mut doc, id, "Width")? ?? 0
+        let h = lookup_int(data, mut doc, id, "Height")? ?? 0
+        return "Image, $w × $h"
+    }
+    if sub == "Form" { return "Drawing" }
+    if kind == "Metadata" { return "XMP metadata" }
+    if kind == "Page" { return "Page" }
+    if kind == "Pages" { return "Page list" }
+    if kind == "Catalog" { return "Document catalog" }
+    if kind == "Font" || kind == "FontDescriptor" { return "Font information" }
+    if kind == "Annot" { return "Annotation ($sub)" }
+    if kind == "Outlines" { return "Bookmarks" }
+    if is_stream && kind.is_empty() && lookup_int(data, mut doc, id, "S")? is .Some(_) {
+        return "Fast web view data"
+    }
+    if !kind.is_empty() { return "Unidentified object ($kind)" }
+    if is_stream { "Unidentified data" } else { "Unidentified object" }
+}
+
+priv fn Optimizer.count_kept(mut o: Optimizer, id: pdf.ObjId) fails { pdf.Error } {
+    let data = o.data.view_of()
+    let shape = pdf.arena_get(o.doc.arena, id)
+    if !(shape is .Dict { .. }) && !(shape is .Stream { .. }) { return }
+    if has_name(data, mut o.doc, id, "Type", "Font")? && !has_name(data, mut o.doc, id, "Subtype", "CIDFontType2")? && !has_name(data, mut o.doc, id, "Subtype", "CIDFontType0")? {
+        o.report.kept.fonts += 1
+    }
+    if has_name(data, mut o.doc, id, "Subtype", "Image")? { o.report.kept.images += 1 }
+    if has_name(data, mut o.doc, id, "Type", "Filespec")? { o.report.kept.attachments += 1 }
+    if lookup(data, mut o.doc, id, "FT")? is .Some(ft) {
+        o.report.kept.form_fields += 1
+        if is_name(data, o.doc, ft, "Sig") && lookup(data, mut o.doc, id, "V")? is .Some(_) { o.report.signed = true }
+    }
+    if has_name(data, mut o.doc, id, "Type", "Page")? && lookup(data, mut o.doc, id, "Annots")? is .Some(annots) {
+        for raw in elements(o.doc, annots) {
+            let a = pdf.resolve_obj(data, mut o.doc, raw)?
+            if has_name(data, mut o.doc, a, "Subtype", "Link")? { o.report.kept.links += 1 }
+            else if !has_name(data, mut o.doc, a, "Subtype", "Widget")? && !has_name(data, mut o.doc, a, "Subtype", "Popup")? {
+                o.report.kept.annotations += 1
+            }
+        }
+    }
+    if lookup(data, mut o.doc, id, "Title")? is .Some(_) && lookup_raw(data, o.doc, id, "Parent") is .Some(_) {
+        o.report.kept.bookmarks += 1
+    }
+}
+
+/// Reads the properties and the start of the XMP metadata, which the user sees before deciding.
+priv fn Optimizer.describe_catalog(mut o: Optimizer) fails { pdf.Error } {
+    let data = o.data.view_of()
+    if o.info != 0 {
+        let id = pdf.get_obj(data, mut o.doc, o.info)?
+        for e in entries(o.doc, id) {
+            let val = pdf.resolve_obj(data, mut o.doc, e.val)?
+            if text_bytes(data, o.doc, val) is .Some(raw) {
+                o.report.properties.push(Property { key: key_text(data, o.doc, e.key), value: decode_text(raw.view_of()) })
+            }
+        }
+    }
+    let root = pdf.get_obj(data, mut o.doc, o.root)?
+    if lookup(data, mut o.doc, root, "Metadata")? is .Some(m) {
+        if pdf.arena_get(o.doc.arena, m) is .Stream { dict, data_start, data_len, .. } {
+            let raw = data[data_start..data_start + data_len]
+            let text = pdf.decode_stream_with_dict(data, o.doc.arena, o.doc.objstm_pool.view_of(), dict, raw, 1_000_000) catch { _ => [] }
+            let end = std.num.min<u64>(text.len(), 20_000)
+            let part = std.bytes.Bytes.new()
+            part.push_bytes(text.view_of()[0..end])
+            o.report.xmp = std.bytes.Bytes.into_str_lossy(move part)
+        }
+    }
+}
+
+priv struct StreamFacts {
+    /// Each object number, or the first stream identical to it.
+    canon: Vec<u32>
+    /// Numbers that only say how long a stream is.
+    is_length: Vec<bool>
+}
+
+/// Sorted by size, contents, then position.
+@derive(Copy, Eq, Ord)
+priv struct Print {
+    len: u64
+    hash: u64
+    num: u32
+}
+
+/// How many same-print streams are compared before giving up on finding a twin.
+priv const TWIN_TRIES: u64 = 32
+
+/// Pairs each stream with the first one that has the same dictionary and the same bytes.
+priv fn study_streams(data: [u8], mut doc: pdf.Doc, size: u64) -> StreamFacts fails { pdf.Error } {
+    let canon: Vec<u32> = [i.to_u32() for i in 0..size + 1]
+    let is_length: Vec<bool> = Vec.filled(size + 1, false)
+    let prints: Vec<Print> = []
+    for n in 1..size + 1 {
+        let id = pdf.get_obj(data, mut doc, n.to_u32()) catch { _ => continue }
+        let .Stream { dict, data_start, data_len, .. } = pdf.arena_get(doc.arena, id) else { continue }
+        prints.push(Print { num: n.to_u32(), len: data_len, hash: std.hash.wyhash(data[data_start..data_start + data_len], 0) })
+        if lookup_raw(data, doc, dict, "Length") is .Some(l) && pdf.arena_get(doc.arena, l) is .Ref { num, .. } {
+            if num.to_u64() <= size { is_length[num.to_u64()] = true }
+        }
+    }
+    prints.sort()
+    for i in 1..prints.len() {
+        let p = prints[i]
+        let k = i
+        let tries: u64 = 0
+        while k > 0 && tries < TWIN_TRIES && prints[k - 1].len == p.len && prints[k - 1].hash == p.hash {
+            k -= 1
+            tries += 1
+            let other = prints[k].num
+            if canon[other.to_u64()] == other && same_stream(data, mut doc, p.num, other)? {
+                canon[p.num.to_u64()] = other
+                break
+            }
+        }
+    }
+    StreamFacts { canon: move canon, is_length: move is_length }
+}
+
+priv fn same_stream(data: [u8], mut doc: pdf.Doc, a: u32, b: u32) -> bool fails { pdf.Error } {
+    let x = pdf.get_obj(data, mut doc, a)?
+    let y = pdf.get_obj(data, mut doc, b)?
+    let .Stream { data_start: xs, data_len: xl, .. } = pdf.arena_get(doc.arena, x) else { return false }
+    let .Stream { data_start: ys, data_len: yl, .. } = pdf.arena_get(doc.arena, y) else { return false }
+    if !std.bytes.eq(data[xs..xs + xl], data[ys..ys + yl]) { return false }
+    let dx = as_written(data, mut doc, x)?
+    let dy = as_written(data, mut doc, y)?
+    std.bytes.eq(dx.view_of(), dy.view_of())
+}
+
+/// Superseded copies left behind by editors that save by appending.
+priv fn Optimizer.list_old_versions(mut o: Optimizer) {
+    let data = o.data.view_of()
+    let headers = scan_headers(data)
+    // Same numbers together, oldest first.
+    headers.sort()
+    for i in 0..headers.len() {
+        let h = headers[i]
+        let newest = i + 1 == headers.len() || headers[i + 1].num != h.num
+        let live = h.num < o.copier.map.len() && !(pdf.arena_get(o.doc.arena, pdf.get_obj(data, mut o.doc, h.num.to_u32()) catch { _ => continue }) is .Null)
+        if newest && live { continue }
+        let label = if live { "Older version of object ${h.num}" } else { "Deleted object ${h.num}" }
+        o.report.removed.push(Item { kind: "old_version", label, detail: "", bytes: h.end - h.start, object: h.num })
+    }
+}
+
+priv fn digits_before(data: [u8], from: u64) -> u64 {
+    let p = from
+    while p > 0 && data[p - 1] >= '0' && data[p - 1] <= '9' { p -= 1 }
+    p
+}

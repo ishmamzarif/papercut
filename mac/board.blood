@@ -1,0 +1,199 @@
+/// The merge and extract board: which pages the new file gets, and in what order.
+namespace papercut_mac
+
+pub fn Board.relayout(mut b: Board, w: f32) {
+    let wide = std.num.max(w - SIDE_W - 96.0 - 24.0, TILE_W)
+    b.columns = std.num.max((wide / TILE_W).to_u64(), 1)
+    b.refresh()
+}
+
+/// Rebuilds the rows after the tiles changed, staying at the same place.
+pub fn Board.refresh(mut b: Board) {
+    let was = b.list.offset()
+    let rows = (b.tiles.len() + b.columns - 1) / b.columns
+    b.list = list_of([TILE_H for _ in 0..rows], BOARD_H, 200.0)
+    let _ = b.list.scroll_to(was)
+}
+
+pub fn Board.set(mut b: Board, move tiles: Vec<Tile>) {
+    let was = std.mem.replace(mut b.tiles, move tiles)
+    b.undo.push(move was)
+    if b.undo.len() > 100 { let _ = try b.undo.remove(0) }
+    b.built = []
+    b.error = ""
+    b.keep_chosen()
+    b.refresh()
+}
+
+priv fn Board.keep_chosen(mut b: Board) {
+    let live = [t.key for t in b.tiles]
+    b.chosen.retain({ k => live.contains(k) })
+}
+
+pub fn Board.make(mut b: Board, source: u64, pages: Vec<u64>) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for page in pages { out.push(Tile { key: b.next_key, source, page, turn: 0 }); b.next_key += 1 }
+    out
+}
+
+/// Works out where the held tile would land, from a point measured from its own top left.
+priv fn Board.haul(mut b: Board, x: f32, y: f32) {
+    if b.held == 0 { return }
+    for i in 0..b.tiles.len() {
+        if b.tiles[i].key != b.held { continue }
+        if x >= 0.0 && y >= 0.0 && x < TILE_W && y < TILE_H { b.to = .None; return }
+        let col = ((i % b.columns).to_f32() * TILE_W + x) / TILE_W
+        let row = ((i / b.columns).to_f32() * TILE_H + y) / TILE_H
+        let c = std.num.clamp(col.round(), 0.0, b.columns.to_f32()).to_u64()
+        let r = std.num.max(row, 0.0).to_u64()
+        b.to = .Some(std.num.min(r * b.columns + c, b.tiles.len()))
+        return
+    }
+}
+
+/// The chosen tiles, in order, landing before position `to`.
+pub fn moved(tiles: Vec<Tile>, chosen: Vec<u64>, to: u64) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    for i in 0..tiles.len() + 1 {
+        if i == to { for t in tiles { if chosen.contains(t.key) { out.push(t) } } }
+        if i < tiles.len() && !chosen.contains(tiles[i].key) { out.push(tiles[i]) }
+    }
+    out
+}
+
+pub fn shoved(tiles: Vec<Tile>, chosen: Vec<u64>, way: i64) -> Vec<Tile> {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..tiles.len() { if chosen.contains(tiles[i].key) { if first is .None { first = .Some(i) }; last = i } }
+    let .Some(first) = first else { return tiles.clone() }
+    if way < 0 { moved(tiles, chosen, if first == 0 { 0 } else { first - 1 }) } else { moved(tiles, chosen, std.num.min(tiles.len(), last + 2)) }
+}
+
+/// The tiles of each file to write.
+pub fn Board.files(b: Board) -> Vec<Vec<Tile>> {
+    if b.tiles.is_empty() { return [] }
+    if b.split == 0 { return [b.tiles.clone()] }
+    let out: Vec<Vec<Tile>> = []
+    let i: u64 = 0
+    while i < b.tiles.len() {
+        let end = std.num.min(i + b.split, b.tiles.len())
+        out.push(b.tiles.slice(i, end))
+        i = end
+    }
+    out
+}
+
+pub fn State.arrange(mut s: State, move msg: Msg) {
+    match move msg {
+        .Range { source, text } => if source < s.board.sources.len() { s.board.sources[source].range = move text }
+        .UseRange { source, add } => s.use_range(source, add)
+        .DropSource(at) => {
+            if at >= s.board.sources.len() { return }
+            let _ = try s.board.sources.remove(at)
+            let left: Vec<Tile> = []
+            for t in s.board.tiles {
+                if t.source == at { continue }
+                let u = t
+                if u.source > at { u.source -= 1 }
+                left.push(move u)
+            }
+            s.board.set(move left)
+            // The steps before this one name files by position, so they no longer apply.
+            s.board.undo = []
+        }
+        .MoveSource { source, way } => s.move_source(source, way)
+        .Tap { key, more } => {
+            let was = s.board.chosen.contains(key)
+            if more || s.board.chosen.len() == 1 && was { if was { s.board.chosen.retain({ k => k != key }) } else { s.board.chosen.push(key) } } else { s.board.chosen = [key] }
+        }
+        .Grab(key) => { s.board.held = key; s.board.to = .None }
+        .Haul { x, y } => s.board.haul(x, y)
+        .LetGo { more } => {
+            let key = std.mem.replace(mut s.board.held, 0)
+            let to = std.mem.replace(mut s.board.to, .None)
+            let .Some(to) = to else { if key != 0 { s.arrange(.Tap { key, more }) }; return }
+            // Dragging one of the chosen pages takes the others along.
+            let group: Vec<u64> = if s.board.chosen.contains(key) { s.board.chosen.clone() } else { [key] }
+            let next = moved(s.board.tiles, group, to)
+            s.board.set(move next)
+        }
+        .ClearTaps => s.board.chosen = []
+        .Shove(way) => { let next = shoved(s.board.tiles, s.board.chosen, way); s.board.set(move next) }
+        .TurnTiles => {
+            let next = s.board.tiles.clone()
+            for t in mut next { if s.board.chosen.contains(t.key) { t.turn = (t.turn + 90) % 360 } }
+            s.board.set(move next)
+        }
+        .Twice => {
+            let next: Vec<Tile> = []
+            for t in s.board.tiles {
+                next.push(t)
+                if s.board.chosen.contains(t.key) {
+                    let twin = t
+                    twin.key = s.board.next_key
+                    s.board.next_key += 1
+                    next.push(move twin)
+                }
+            }
+            s.board.set(move next)
+        }
+        .KeepTaps(keep) => {
+            let next: Vec<Tile> = []
+            for t in s.board.tiles { if s.board.chosen.contains(t.key) == keep { next.push(t) } }
+            s.board.set(move next)
+            s.board.chosen = []
+        }
+        .BoardUndo => {
+            let was = s.board.undo.pop() catch { _ => return }
+            s.board.tiles = move was
+            s.board.built = []
+            s.board.keep_chosen()
+            s.board.refresh()
+        }
+        .BoardScroll(dy) => { let _ = s.board.list.scroll_by(dy) }
+        .Split(n) => { s.board.split = n; s.board.built = [] }
+        .SplitText(text) => {
+            let n = std.num.parse_u64(text.trim()) ?? 0
+            if n > 0 { s.board.split = n }
+            s.board.split_text = move text
+            s.board.built = []
+        }
+        .Build => { s.board.busy = true; s.board.error = ""; s.todo.push(.Build) }
+        .SaveBuilt(id) => s.todo.push(.SaveCopy(move id))
+        .Fresh => { s.board = Board { list: empty_list() }; s.board.relayout(s.w) }
+        _ => {}
+    }
+}
+
+priv fn State.use_range(mut s: State, source: u64, add: bool) {
+    if source >= s.board.sources.len() { return }
+    let pages = papercut.ranges.parse(s.board.sources[source].range, s.board.sources[source].pages, true) catch { e => { s.board.error = e.message(); return } }
+    let fresh = s.board.make(source, pages)
+    let next: Vec<Tile> = []
+    let placed = add
+    if add { next = s.board.tiles.clone() } else {
+        // The new pages take the place where this file's pages began.
+        for t in s.board.tiles {
+            if t.source != source { next.push(t); continue }
+            if !placed { for f in fresh { next.push(f) }; placed = true }
+        }
+    }
+    if add || !placed { for f in fresh { next.push(f) } }
+    s.board.set(move next)
+}
+
+/// Swaps a file with its neighbour, and gathers the pages of each file together in the new order.
+priv fn State.move_source(mut s: State, at: u64, way: i64) {
+    let to = at.to_i64() + way
+    if to < 0 || to >= s.board.sources.len().to_i64() { return }
+    s.board.sources.swap(at, to.to_u64())
+    let next: Vec<Tile> = []
+    for k in 0..s.board.sources.len() {
+        for t in s.board.tiles {
+            let now = if t.source == at { to.to_u64() } else if t.source == to.to_u64() { at } else { t.source }
+            if now == k { let u = t; u.source = now; next.push(move u) }
+        }
+    }
+    s.board.set(move next)
+    s.board.undo = []
+}

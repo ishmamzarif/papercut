@@ -1,0 +1,120 @@
+/// What a file contains and what an operation did to it, in a form both apps can show.
+namespace papercut
+
+/// One thing taken out of a file.
+@derive(std.Json)
+pub struct Item {
+    /// `info`, `xmp`, `thumbnail`, `editor`, `old_version`, `leftover` or `web_view`.
+    pub kind: str
+    pub label: str
+    /// The actual value, when it is short enough to show.
+    pub detail: str
+    pub bytes: u64
+    pub object: u64
+}
+
+/// A document property, such as its title.
+@derive(std.Json)
+pub struct Property {
+    pub key: str
+    pub value: str
+}
+
+@derive(Copy, std.Json)
+pub struct Repacked {
+    pub streams_total: u64
+    pub streams_recompressed: u64
+    pub stream_bytes_saved: u64
+    pub duplicates_merged: u64
+    pub duplicate_bytes_saved: u64
+    pub objects_packed: u64
+}
+
+@derive(Copy, std.Json)
+pub struct Kept {
+    pub pages: u64
+    pub fonts: u64
+    pub images: u64
+    pub links: u64
+    pub annotations: u64
+    pub bookmarks: u64
+    pub form_fields: u64
+    pub attachments: u64
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub input_bytes: u64
+    pub output_bytes: u64
+    pub signed: bool
+    pub removed: Vec<Item>
+    pub repacked: Repacked
+    pub kept: Kept
+    pub properties: Vec<Property>
+    /// The start of the XMP metadata, as text.
+    pub xmp: str
+}
+
+pub fn Report.new(input_bytes: u64) -> Report {
+    Report {
+        input_bytes
+        output_bytes: 0
+        signed: false
+        removed: []
+        repacked: Repacked {
+            streams_total: 0, streams_recompressed: 0, stream_bytes_saved: 0,
+            duplicates_merged: 0, duplicate_bytes_saved: 0, objects_packed: 0,
+        }
+        kept: Kept {
+            pages: 0, fonts: 0, images: 0, links: 0, annotations: 0, bookmarks: 0, form_fields: 0,
+            attachments: 0,
+        }
+        properties: []
+        xmp: ""
+    }
+}
+
+/// A count of bytes for people: `812 bytes`, `4.2 KB`, `1.3 MB`.
+pub fn format_bytes(n: u64) -> str {
+    if n < 1000 { return "$n bytes" }
+    let tenths = if n < 1_000_000 { (n + 50) / 100 } else { (n + 50_000) / 100_000 }
+    let unit = if n < 1_000_000 { "KB" } else { "MB" }
+    if tenths % 10 == 0 { "${tenths / 10} $unit" } else { "${tenths / 10}.${tenths % 10} $unit" }
+}
+
+priv fn plural(n: u64, one: str) -> str {
+    if n == 1 { "1 $one" } else { "$n ${one}s" }
+}
+
+/// The report as plain text, for copying or saving.
+pub fn Report.to_text(r: Report, name: str) -> str {
+    let s = "Papercut compression report\n"
+    s.push("File: $name\n")
+    s.push("Before: ${format_bytes(r.input_bytes)}\nAfter: ${format_bytes(r.output_bytes)}\n")
+    if r.output_bytes < r.input_bytes {
+        let saved = r.input_bytes - r.output_bytes
+        let permille = saved * 1000 / r.input_bytes
+        s.push("Saved: ${format_bytes(saved)} (${permille / 10}.${permille % 10}%)\n")
+    }
+    s.push("\nREMOVED FOR GOOD\n")
+    if r.removed.is_empty() { s.push("Nothing.\n") }
+    for item in r.removed {
+        s.push("- ${item.label}")
+        if !item.detail.is_empty() { s.push(": ${item.detail}") }
+        if item.kind == "leftover" { s.push(", not used by anything") }
+        s.push(" (${format_bytes(item.bytes)}")
+        if item.object != 0 { s.push(", object ${item.object}") }
+        s.push(")\n")
+    }
+    let p = r.repacked
+    s.push("\nREPACKED, NOTHING LOST\n")
+    s.push("- ${p.streams_recompressed} of ${plural(p.streams_total, "data stream")} recompressed, saving ${format_bytes(p.stream_bytes_saved)}\n")
+    s.push("- ${p.duplicates_merged} identical copies merged, saving ${format_bytes(p.duplicate_bytes_saved)}\n")
+    s.push("- ${plural(p.objects_packed, "small object")} packed together\n")
+    let k = r.kept
+    s.push("\nKEPT\n")
+    s.push("- ${plural(k.pages, "page")}\n- ${plural(k.fonts, "font")}\n- ${plural(k.images, "image")}\n")
+    s.push("- ${plural(k.links, "link")}\n- ${plural(k.annotations, "annotation")}\n- ${plural(k.bookmarks, "bookmark")}\n")
+    s.push("- ${plural(k.form_fields, "form field")}\n- ${plural(k.attachments, "attachment")}\n")
+    s
+}

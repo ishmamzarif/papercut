@@ -1,0 +1,473 @@
+/// Saving notes into a PDF as standard annotations. The original bytes stay untouched at the start
+/// of the file; everything new is appended after them.
+namespace papercut
+
+@derive(Copy)
+priv struct Added {
+    num: u32
+    gen: u16
+    at: u64
+}
+
+/// The original followed by an update that adds `notes`.
+pub fn save_annotated(data: [u8], notes: [Note], author: str) -> Vec<u8> fails { pdf.Error } {
+    if !std.bytes.starts_with(data, "%PDF-") { fail .Unsupported { what: "extra data before the start of the PDF" } }
+    let doc = pdf.parse_doc(data)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let .Some(trailer) = find_trailer(data, mut doc) else { fail .InvalidTrailer }
+    let out = std.bytes.Bytes.with_capacity(data.len() + notes.len() * 1024)
+    out.push_bytes(data)
+    if data[data.len() - 1] != '\n' { out.push_byte('\n') }
+    let next = object_limit(data, mut doc).to_u32()
+    let first = next
+    let added: Vec<Added> = []
+    // Numbers first: a reply names the note it answers.
+    let numbers: Vec<u32> = []
+    for n in notes {
+        numbers.push(next)
+        next += 1
+        if n.kind != "reply" { next += 1 }
+    }
+    let order: Vec<u64> = [i for i in 0..notes.len()]
+    order.sort_by { a, b => std.text.cmp(notes[a].id, notes[b].id) }
+    let page_of: Vec<u64> = []
+    for i in 0..notes.len() { page_of.push(notes[root_note(notes, order, i)].page) }
+    for p in 0..pages.len() {
+        let mine: Vec<u64> = []
+        for i in 0..notes.len() { if page_of[i] == p { mine.push(i) } }
+        if mine.is_empty() { continue }
+        let info = pages[p]
+        let page = pdf.get_obj(data, mut doc, info.obj_num)?
+        added.push(Added { num: info.obj_num, gen: info.gen, at: out.len() })
+        out.push_str("${info.obj_num} ${info.gen} obj\n<<")
+        let c = Copier.verbatim()
+        let sink = Sink.new(1, 7, true)
+        copy_entries(data, mut doc, page, ["Annots"], mut c, mut sink, mut out)?
+        out.push_str("/Annots[")
+        if lookup(data, mut doc, page, "Annots")? is .Some(old) {
+            for a in elements(doc, old) { copy_value(data, mut doc, a, mut c, mut sink, mut out)? }
+        }
+        for i in mine { out.push_str(" ${numbers[i]} 0 R") }
+        out.push_str("]>>\nendobj\n")
+        for i in mine {
+            let parent: u32 = if notes[i].parent_id.is_empty() { 0 } else {
+                match find_id(notes, order, notes[i].parent_id) { .Some(k) => numbers[k], .None => 0 }
+            }
+            let anchor = notes[root_note(notes, order, i)].rect.clone()
+            write_note(mut out, mut added, notes[i], numbers[i], info.obj_num, info.gen, parent, anchor, author)
+        }
+    }
+    if added.is_empty() { fail .InvalidPageRange { msg: "there are no notes on any page of this document" } }
+    write_update(data, mut doc, trailer, mut added, first, next, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_id(notes: [Note], order: Vec<u64>, id: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.text.cmp(notes[order[mid]].id, id) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < order.len() && notes[order[lo]].id == id { .Some(order[lo]) } else { .None }
+}
+
+/// The note at the top of the thread `at` belongs to.
+priv fn root_note(notes: [Note], order: Vec<u64>, at: u64) -> u64 {
+    let cur = at
+    for _ in 0..notes.len() {
+        if notes[cur].parent_id.is_empty() { return cur }
+        let .Some(up) = find_id(notes, order, notes[cur].parent_id) else { return cur }
+        cur = up
+    }
+    cur
+}
+
+priv fn write_update(
+    data: [u8], mut doc: pdf.Doc, trailer: Trailer, mut added: Vec<Added>, first: u32, next: u32, mut out: std.bytes.Bytes,
+) fails { pdf.Error } {
+    let _ = first
+    added.sort_by { a, b => if a.num < b.num { .Less } else if a.num > b.num { .Greater } else { .Equal } }
+    let c = Copier.verbatim()
+    let sink = Sink.new(1, 7, true)
+    let shared = std.bytes.Bytes.new()
+    for key in ["Root", "Info", "ID"] {
+        if lookup_raw(data, doc, trailer.dict, key) is .Some(v) {
+            shared.push_str("/$key ")
+            copy_value(data, mut doc, v, mut c, mut sink, mut shared)?
+        }
+    }
+    shared.push_str("/Prev ${trailer.at}")
+    let start = out.len()
+    if trailer.is_table {
+        out.push_str("xref\n")
+        let i: u64 = 0
+        while i < added.len() {
+            let j = i + 1
+            while j < added.len() && added[j].num == added[j - 1].num + 1 { j += 1 }
+            out.push_str("${added[i].num} ${j - i}\n")
+            for k in i..j {
+                push_padded(mut out, added[k].at, 10)
+                out.push_byte(' ')
+                push_padded(mut out, added[k].gen.to_u64(), 5)
+                out.push_str(" n \n")
+            }
+            i = j
+        }
+        out.push_str("trailer\n<</Size $next")
+        out.push_bytes(shared.view_of())
+        out.push_str(">>\nstartxref\n$start\n%%EOF\n")
+        return
+    }
+    // The original indexes itself with a stream, so the update must too.
+    added.push(Added { num: next, gen: 0, at: start })
+    let rows = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    for a in added {
+        rows.push_byte(1)
+        rows.push_u64_be(a.at)
+        rows.push_u16_be(a.gen)
+        index.push_str("${a.num} 1 ")
+    }
+    out.push_str("$next 0 obj\n<</Type/XRef/Size ${next + 1}/W[1 8 2]/Index[")
+    out.push_bytes(index.view_of())
+    out.push_str("]")
+    out.push_bytes(shared.view_of())
+    out.push_str("/Length ${rows.len()}>>\nstream\n")
+    out.push_bytes(rows.view_of())
+    out.push_str("\nendstream\nendobj\nstartxref\n$start\n%%EOF\n")
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    let text = "$n"
+    for _ in text.len()..width { out.push_byte('0') }
+    out.push_str(text)
+}
+
+/// A coordinate with at most two decimals.
+priv fn push_num(mut out: std.bytes.Bytes, x: f64) {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, 2)
+    out.push_str(s)
+    out.push_byte(' ')
+}
+
+priv fn push_nums(mut out: std.bytes.Bytes, xs: [f64]) {
+    for x in xs { push_num(mut out, x) }
+}
+
+/// `2026-12-29T15:04:05.000Z` as `D:20261229150405Z`; nothing when it is not a time.
+priv fn pdf_date(iso: str) -> str {
+    let digits = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(iso) {
+        if b == '.' || b == 'Z' || b == '+' { break }
+        if b >= '0' && b <= '9' { digits.push_byte(b) }
+    }
+    if digits.len() != 14 { return "" }
+    "D:${digits.to_str() ?? ""}Z"
+}
+
+priv fn write_note(
+    mut out: std.bytes.Bytes, mut added: Vec<Added>, n: Note, num: u32, page: u32, gen: u16, parent: u32,
+    anchor: Vec<f64>, author: str,
+) {
+    let look = std.bytes.Bytes.new()
+    let extra = std.bytes.Bytes.new()
+    let fonts = false
+    let blend = false
+    let rect: Vec<f64> = if n.rect.len() == 4 { n.rect.clone() } else if anchor.len() == 4 { anchor.clone() } else { [36.0, 36.0, 60.0, 60.0] }
+    let subtype = "Text"
+    let rgb = std.bytes.Bytes.new()
+    let (r, g, b) = parse_color(n.color) ?? (255, 212, 0)
+    for v in [r, g, b] { push_num(mut rgb, v.to_f64() / 255.0) }
+    match n.kind {
+        "highlight" | "comment" => {
+            subtype = "Highlight"
+            blend = true
+            look.push_str("/G gs ")
+            look.push_bytes(rgb.view_of())
+            look.push_str("rg ")
+            for q in n.quads { push_quad_fill(mut look, q) }
+        },
+        "underline" | "strikeout" => {
+            subtype = if n.kind == "underline" { "Underline" } else { "StrikeOut" }
+            look.push_bytes(rgb.view_of())
+            look.push_str("RG ")
+            for q in n.quads {
+                // Along the baseline side of each line, or through its middle.
+                let t = if n.kind == "underline" { 0.06 } else { 0.45 }
+                push_num(mut look, std.num.max(1.0, std.f64.abs(q[1] - q[5]) * 0.07))
+                look.push_str("w ")
+                push_nums(mut look, [q[4] + (q[0] - q[4]) * t, q[5] + (q[1] - q[5]) * t])
+                look.push_str("m ")
+                push_nums(mut look, [q[6] + (q[2] - q[6]) * t, q[7] + (q[3] - q[7]) * t])
+                look.push_str("l S ")
+            }
+        },
+        "ink" => {
+            subtype = "Ink"
+            push_pen(mut look, rgb, n.width)
+            extra.push_str("/InkList[")
+            for s in n.strokes {
+                extra.push_str("[")
+                push_nums(mut extra, s.view_of())
+                extra.push_str("]")
+                push_path(mut look, s)
+            }
+            extra.push_str("]")
+        },
+        "rectangle" => {
+            subtype = "Square"
+            push_pen(mut look, rgb, n.width)
+            let h = n.width / 2.0
+            push_nums(mut look, [rect[0] + h, rect[1] + h, rect[2] - rect[0] - n.width, rect[3] - rect[1] - n.width])
+            look.push_str("re S ")
+        },
+        "ellipse" => {
+            subtype = "Circle"
+            push_pen(mut look, rgb, n.width)
+            push_ellipse(mut look, rect, n.width / 2.0)
+        },
+        "arrow" => {
+            subtype = "Line"
+            push_pen(mut look, rgb, n.width)
+            push_arrow(mut look, n.strokes[0], n.width)
+            extra.push_str("/L[")
+            push_nums(mut extra, n.strokes[0].view_of())
+            extra.push_str("]/LE[/None/OpenArrow]")
+        },
+        "text" => {
+            subtype = "FreeText"
+            fonts = true
+            push_text_box(mut look, n, rect, rgb)
+            extra.push_str("/DA(/Helv ")
+            push_num(mut extra, n.font_size)
+            extra.push_str("Tf ")
+            extra.push_bytes(rgb.view_of())
+            extra.push_str("rg)")
+        },
+        _ => {
+            extra.push_str("/Name/Comment")
+            push_icon(mut look, rect, rgb)
+        },
+    }
+    if !n.quads.is_empty() && blend || n.kind == "underline" || n.kind == "strikeout" {
+        extra.push_str("/QuadPoints[")
+        for q in n.quads { push_nums(mut extra, q.view_of()) }
+        extra.push_str("]")
+    }
+    if n.kind == "ink" || n.kind == "rectangle" || n.kind == "ellipse" || n.kind == "arrow" {
+        extra.push_str("/BS<</W ")
+        push_num(mut extra, n.width)
+        extra.push_str(">>")
+    }
+    added.push(Added { num, gen: 0, at: out.len() })
+    // Print; replies and pinned notes also keep their size when zooming.
+    out.push_str("$num 0 obj\n<</Type/Annot/Subtype/$subtype/P $page $gen R/F ${if subtype == "Text" { "28" } else { "4" }}/Rect[")
+    push_nums(mut out, rect.view_of())
+    out.push_str("]/C[")
+    out.push_bytes(rgb.view_of())
+    out.push_str("]/NM")
+    push_string(mut out, encode_text(n.id).view_of())
+    out.push_str("/Contents")
+    push_string(mut out, encode_text(n.content).view_of())
+    if !author.is_empty() {
+        out.push_str("/T")
+        push_string(mut out, encode_text(author).view_of())
+    }
+    let created = pdf_date(n.created_at)
+    let updated = pdf_date(n.updated_at)
+    if !created.is_empty() { out.push_str("/CreationDate($created)") }
+    if !updated.is_empty() { out.push_str("/M($updated)") }
+    if parent != 0 { out.push_str("/IRT $parent 0 R/RT/R") }
+    out.push_bytes(extra.view_of())
+    if n.kind == "reply" {
+        out.push_str(">>\nendobj\n")
+        return
+    }
+    out.push_str("/AP<</N ${num + 1} 0 R>>>>\nendobj\n")
+    added.push(Added { num: num + 1, gen: 0, at: out.len() })
+    out.push_str("${num + 1} 0 obj\n<</Type/XObject/Subtype/Form/BBox[")
+    push_nums(mut out, rect.view_of())
+    out.push_str("]/Resources<<")
+    if blend { out.push_str("/ExtGState<</G<</BM/Multiply/ca 1>>>>") }
+    if fonts { out.push_str("/Font<</Helv<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>>>") }
+    out.push_str(">>")
+    if blend { out.push_str("/Group<</S/Transparency>>") }
+    out.push_str("/Length ${look.len()}>>\nstream\n")
+    out.push_bytes(look.view_of())
+    out.push_str("\nendstream\nendobj\n")
+}
+
+priv fn push_pen(mut look: std.bytes.Bytes, rgb: std.bytes.Bytes, width: f64) {
+    look.push_bytes(rgb.view_of())
+    look.push_str("RG 1 J 1 j ")
+    push_num(mut look, width)
+    look.push_str("w ")
+}
+
+priv fn push_quad_fill(mut look: std.bytes.Bytes, q: Vec<f64>) {
+    push_nums(mut look, [q[0], q[1]])
+    look.push_str("m ")
+    push_nums(mut look, [q[2], q[3]])
+    look.push_str("l ")
+    push_nums(mut look, [q[6], q[7]])
+    look.push_str("l ")
+    push_nums(mut look, [q[4], q[5]])
+    look.push_str("l h f ")
+}
+
+/// A stroke through the middles of its segments, which hides the corners of hand drawing.
+priv fn push_path(mut look: std.bytes.Bytes, s: Vec<f64>) {
+    if s.len() < 2 { return }
+    push_nums(mut look, [s[0], s[1]])
+    look.push_str("m ")
+    let px = s[0]
+    let py = s[1]
+    let i: u64 = 2
+    while i + 1 < s.len() {
+        let mx = (s[i - 2] + s[i]) / 2.0
+        let my = (s[i - 1] + s[i + 1]) / 2.0
+        let cx = s[i - 2]
+        let cy = s[i - 1]
+        push_nums(mut look, [px + (cx - px) * 2.0 / 3.0, py + (cy - py) * 2.0 / 3.0, mx + (cx - mx) * 2.0 / 3.0, my + (cy - my) * 2.0 / 3.0, mx, my])
+        look.push_str("c ")
+        px = mx
+        py = my
+        i += 2
+    }
+    push_nums(mut look, [s[s.len() - 2], s[s.len() - 1]])
+    look.push_str("l S ")
+}
+
+priv fn push_ellipse(mut look: std.bytes.Bytes, r: Vec<f64>, inset: f64) {
+    let cx = (r[0] + r[2]) / 2.0
+    let cy = (r[1] + r[3]) / 2.0
+    let rx = std.num.max((r[2] - r[0]) / 2.0 - inset, 0.1)
+    let ry = std.num.max((r[3] - r[1]) / 2.0 - inset, 0.1)
+    let kx = rx * 0.5523
+    let ky = ry * 0.5523
+    push_nums(mut look, [cx + rx, cy])
+    look.push_str("m ")
+    push_nums(mut look, [cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry])
+    look.push_str("c ")
+    push_nums(mut look, [cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy])
+    look.push_str("c ")
+    push_nums(mut look, [cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry])
+    look.push_str("c ")
+    push_nums(mut look, [cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy])
+    look.push_str("c h S ")
+}
+
+/// The line, then a head whose sides are 30 degrees off it.
+priv fn push_arrow(mut look: std.bytes.Bytes, s: Vec<f64>, width: f64) {
+    let dx = s[2] - s[0]
+    let dy = s[3] - s[1]
+    let len = std.num.max((dx * dx + dy * dy).sqrt(), 0.01)
+    let size = std.num.min(6.0 + width * 3.0, len)
+    let ux = dx / len * size
+    let uy = dy / len * size
+    push_nums(mut look, [s[0], s[1]])
+    look.push_str("m ")
+    push_nums(mut look, [s[2], s[3]])
+    look.push_str("l ")
+    push_nums(mut look, [s[2] - ux * 0.866 + uy * 0.5, s[3] - uy * 0.866 - ux * 0.5])
+    look.push_str("m ")
+    push_nums(mut look, [s[2], s[3]])
+    look.push_str("l ")
+    push_nums(mut look, [s[2] - ux * 0.866 - uy * 0.5, s[3] - uy * 0.866 + ux * 0.5])
+    look.push_str("l S ")
+}
+
+priv fn push_icon(mut look: std.bytes.Bytes, r: Vec<f64>, rgb: std.bytes.Bytes) {
+    let w = r[2] - r[0]
+    let h = r[3] - r[1]
+    look.push_bytes(rgb.view_of())
+    look.push_str("rg 0.1 0.1 0.1 RG 1 w ")
+    push_nums(mut look, [r[0] + 0.5, r[1] + 0.5, w - 1.0, h - 1.0])
+    look.push_str("re B ")
+    for t in [0.3f64, 0.5, 0.7] {
+        push_nums(mut look, [r[0] + w * 0.2, r[1] + h * t])
+        look.push_str("m ")
+        push_nums(mut look, [r[2] - w * 0.2, r[1] + h * t])
+        look.push_str("l S ")
+    }
+}
+
+/// Helvetica advance widths for space to `~`, in thousandths of the font size.
+priv const HELVETICA: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+    556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+
+pub fn text_width(line: [u8], size: f64) -> f64 {
+    let total: u64 = 0
+    for b in line { total += if b >= 32 && b < 127 { HELVETICA[(b - 32).to_u64()].to_u64() } else { 556 } }
+    total.to_f64() * size / 1000.0
+}
+
+/// Breaks text into lines no wider than `width`, at spaces where it can.
+pub fn wrap_text(text: str, size: f64, width: f64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for para in text.split("\n") {
+        let line: Vec<u8> = []
+        for word in para.split(" ") {
+            let w = latin(word)
+            let joined = line.clone()
+            if !joined.is_empty() { joined.push(' ') }
+            joined.push_bytes(w.view_of())
+            if text_width(joined.view_of(), size) <= width { line = move joined; continue }
+            if !line.is_empty() { out.push(std.mem.replace(mut line, [])) }
+            for b in w {
+                line.push(b)
+                if text_width(line.view_of(), size) > width && line.len() > 1 {
+                    let _ = try line.pop()
+                    out.push(std.mem.replace(mut line, [b]))
+                }
+            }
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// Text in the base font's encoding. Characters it lacks show as `?`; the note itself keeps them.
+priv fn latin(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        let b: u32 = match c {
+            0x2018 => 0x91,
+            0x2019 => 0x92,
+            0x201C => 0x93,
+            0x201D => 0x94,
+            0x2022 => 0x95,
+            0x2013 => 0x96,
+            0x2014 => 0x97,
+            0x2026 => 0x85,
+            0x20AC => 0x80,
+            _ => if c < 32 || (c >= 127 && c < 160) || c > 255 { 63 } else { c },
+        }
+        out.push(b.to_u8())
+    }
+    out
+}
+
+priv fn push_text_box(mut look: std.bytes.Bytes, n: Note, r: Vec<f64>, rgb: std.bytes.Bytes) {
+    look.push_str("BT /Helv ")
+    push_num(mut look, n.font_size)
+    look.push_str("Tf ")
+    look.push_bytes(rgb.view_of())
+    look.push_str("rg ")
+    let leading = n.font_size * 1.2
+    push_num(mut look, leading)
+    look.push_str("TL ")
+    push_nums(mut look, [r[0] + 2.0, r[3] - 2.0 - n.font_size * 0.93])
+    look.push_str("Td ")
+    for line in wrap_text(n.content, n.font_size, r[2] - r[0] - 4.0) {
+        push_string(mut look, line.view_of())
+        look.push_str("Tj T* ")
+    }
+    look.push_str("ET ")
+}

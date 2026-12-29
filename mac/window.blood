@@ -1,0 +1,125 @@
+/// The window: the sidebar, the open page, and what floats over it.
+namespace papercut_mac
+
+const NAV: [(Route, str, str); 8] = [
+    (.Home, "house", "Home"), (.Drive, "link", "Google Drive"), (.Library, "books.vertical", "Library"),
+    (.Annotations, "text.quote", "Annotations"), (.Compress, "arrow.down.right.and.arrow.up.left", "Compress"),
+    (.Merge, "square.stack.3d.up", "Merge"), (.Extract, "scissors", "Extract, splice"), (.Settings, "gearshape", "Settings"),
+]
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = make_look(mut v, s.dark())
+    let st = v.style(ui.Style { bg: .Some(l.ground), pad: ui.Insets.zero() })
+    v.stack("root", ui.Box { style: st, h: .Fill }) { mut v =>
+        v.row("app", ui.Box { h: .Fill }) { mut v =>
+            sidebar(mut v, l, s)
+            upright(mut v, l, "side_line")
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                match s.route {
+                    .Home => home(mut v, l, s)
+                    .Drive => drive_page(mut v, l, s)
+                    .Library => library(mut v, l, s)
+                    .Annotations => annotations(mut v, l, s)
+                    .Compress => compress(mut v, l, s)
+                    .Merge | .Extract => board(mut v, l, s)
+                    .Settings => settings(mut v, l, s)
+                    .Reader => reader(mut v, l, s)
+                }
+            }
+            v.key(.Escape, ui.Mods {}, .Escape)
+            v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .ChooseFiles)
+            v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .Go(.Settings))
+        }
+        if !s.notice.is_empty() { notice(mut v, l, s) }
+        if s.question is .Some(q) { question(mut v, l, s, q) }
+    }
+}
+
+fn sidebar(mut v: ui.View<Msg>, l: Look, s: State) {
+    let slim = s.route == .Reader
+    v.col("side", ui.Box { w: fixed((if slim { RAIL_W } else { SIDE_W }) - 1.0), h: .Fill, gap: 1.0, pad: ui.Insets { top: 20.0, bottom: 14.0 } }) { mut v =>
+        if !slim { wordmark(mut v, l) }
+        nav_line(mut v, l, "open", "folder", "Open PDF", slim, false, .ChooseFiles)
+        for i in 0..NAV.len() {
+            let (route, symbol, name) = NAV[i]
+            if route == .Settings { v.spacer("push", .Fill, .Fill) }
+            if route == .Compress && !slim { v.col("group", ui.Box { pad: ui.Insets { left: 20.0, top: 18.0, bottom: 5.0 } }) { mut v => v.text("text", "PDF tools", l.t_help) } }
+            nav_line(mut v, l, name, symbol, name, slim, s.route == route, .Go(route))
+        }
+    }
+}
+
+fn nav_line(mut v: ui.View<Msg>, l: Look, key: str, symbol: str, name: str, slim: bool, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { l.raise } else { ui.Color.clear() }), hover_bg: .Some(l.raise) })
+    let mark = v.style(ui.Style { bg: .Some(if on { l.red } else { ui.Color.clear() }) })
+    v.row(key, ui.Box { style: st, h: fixed(36.0), align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(if on { "$name, this page" } else { name.clone() })
+        v.rect("mark", ui.Box { style: mark, w: fixed(3.0), h: .Fill })
+        v.spacer("pad", fixed(if slim { 14.0 } else { 17.0 }), fixed(1.0))
+        v.system_symbol("symbol", symbol, 20.0, 14.0, ui.FACE_REGULAR, .Color { color: if on { l.text } else { l.soft } })
+        if !slim {
+            v.spacer("gap", fixed(11.0), fixed(1.0))
+            v.text("name", name, if on { l.t_body } else { l.t_soft })
+        }
+    }
+}
+
+/// The name, cut in two along a blade line, the lower half slipped aside.
+fn wordmark(mut v: ui.View<Msg>, l: Look) {
+    let font = ui.Font { size_pt: 32.0, face: FACE_TITLE, explicit_face: true }
+    let half = v.style(ui.Style { clip_children: true })
+    let cut: f32 = 30.0
+    v.col("wordmark", ui.Box { h: fixed(62.0), pad: ui.Insets { left: 20.0 }, gap: 1.5 }) { mut v =>
+        v.describe_label("Papercut")
+        v.stack("top", ui.Box { style: half, w: fixed(150.0), h: fixed(cut) }) { mut v =>
+            let _ = v.paint_text("PAPERCUT", ui.PaintText { at: ui.Rect.new(2.0, 0.0, 148.0, 46.0), color: l.text, font })
+            v.spacer("room", .Fill, .Fill)
+        }
+        v.stack("low", ui.Box { style: half, w: fixed(150.0), h: fixed(46.0 - cut) }) { mut v =>
+            let _ = v.paint_text("PAPERCUT", ui.PaintText { at: ui.Rect.new(0.0, 0.0 - cut, 148.0, 46.0), color: l.red, font })
+            v.spacer("room", .Fill, .Fill)
+        }
+    }
+}
+
+fn notice(mut v: ui.View<Msg>, l: Look, s: State) {
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("notice", ui.Box { style: over, h: .Fill, justify: .End, align: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(l.raise), border_w: 1.0, border: .Some(l.line_strong), pad: ui.Insets { left: 16.0, right: 6.0, top: 6.0, bottom: 6.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.4 })
+        let wide = std.num.min(s.w - 80.0, 9.0 * s.notice.len().to_f32() + 70.0)
+        v.row("box", ui.Box { style: st, w: fixed(std.num.min(wide, 640.0)), gap: 10.0, align: .Center }) { mut v =>
+            say(mut v, "text", s.notice, l.t_body)
+            v.describe_live_polite()
+            icon(mut v, l, "close", "xmark", "Dismiss", false, true, .Notice(""))
+        }
+    }
+}
+
+fn question(mut v: ui.View<Msg>, l: Look, s: State, q: Question) {
+    let (title, text, act) = match q {
+        .RemoveDocument(id) => {
+            let name = if s.entry(id) is .Some(e) { e.name.clone() } else { "this document" }
+            ("Delete this document?", "Papercut's copy of ${short(name, 60)} and all its notes will be deleted from this Mac. This cannot be undone. The file you opened it from is not touched.", "Delete")
+        }
+        .RemoveEverything => ("Delete everything?", "All ${plural(s.entries.len(), "document")} in the library and every note will be deleted from this Mac. This cannot be undone. The files you opened are not touched.", "Delete everything")
+        .DeleteNote(id) => {
+            let n = s.r.thread(id).len() - 1
+            ("Delete this note?", "${if n == 1 { "One reply" } else { "Its $n replies" }} will go with it. You can undo this.", "Delete")
+        }
+    }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.55)) })
+    v.col("question", ui.Box { style: scrim, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(l.raise), border_w: 1.0, border: .Some(l.line_strong), pad: ui.Insets.all(24.0) })
+        v.col("panel", ui.Box { style: st, w: fixed(460.0), gap: 14.0 }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Answer(false))
+            v.text("title", title, l.t_heading)
+            say(mut v, "text", text, l.t_soft)
+            v.row("acts", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+                button(mut v, l, "no", "Cancel", .Plain, true, .Answer(false))
+                button(mut v, l, "yes", act, .Primary, true, .Answer(true))
+            }
+        }
+    }
+}

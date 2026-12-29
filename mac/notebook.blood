@@ -1,0 +1,211 @@
+/// The notes of the open document: changing them, stepping back, and laying them out as threads.
+namespace papercut_mac
+
+pub fn Reader.note_at(r: Reader, id: str) -> Option<u64> {
+    for i in 0..r.notes.len() { if r.notes[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Reader.depth(r: Reader, id: str) -> u64 {
+    let depth: u64 = 0
+    let at = id.clone()
+    while depth <= r.notes.len() {
+        let .Some(i) = r.note_at(at) else { break }
+        if r.notes[i].parent_id.is_empty() { break }
+        at = r.notes[i].parent_id.clone()
+        depth += 1
+    }
+    depth
+}
+
+/// Makes one step of changes that can be undone together.
+pub fn State.change(mut s: State, move step: Vec<Change>) {
+    if step.is_empty() { return }
+    apply(mut s.r, step, true)
+    s.r.past.push(move step)
+    if s.r.past.len() > 200 { let _ = try s.r.past.remove(0) }
+    s.r.future = []
+    s.r.burst = ""
+    s.saved_soon()
+}
+
+/// Edits one note. Changes with the same `burst`, such as typing, undo as one step.
+pub fn State.edit(mut s: State, id: str, burst: str, change: (mut papercut.Note) -> ()) {
+    let .Some(i) = s.r.note_at(id) else { return }
+    let before = s.r.notes[i].clone()
+    let after = before.clone()
+    change(mut after)
+    after.updated_at = s.now.clone()
+    if !burst.is_empty() && burst == s.r.burst && !s.r.past.is_empty() {
+        let last = s.r.past.len() - 1
+        s.r.past[last][0].after = .Some(after.clone())
+        apply(mut s.r, [Change { before: .Some(move before), after: .Some(move after) }], true)
+        s.saved_soon()
+        return
+    }
+    s.change([Change { before: .Some(move before), after: .Some(move after) }])
+    s.r.burst = burst.clone()
+}
+
+pub fn State.add_note(mut s: State, move n: papercut.Note) {
+    s.r.chosen = n.id.clone()
+    s.r.panel = true
+    s.change([Change { before: .None, after: .Some(move n) }])
+}
+
+/// A note and everything under it.
+pub fn Reader.thread(r: Reader, id: str) -> Vec<str> {
+    let out: Vec<str> = [id.clone()]
+    let i: u64 = 0
+    while i < out.len() {
+        for n in r.notes { if n.parent_id == out[i] && !out.contains(n.id) { out.push(n.id.clone()) } }
+        i += 1
+    }
+    out
+}
+
+pub fn State.delete_note(mut s: State, id: str) {
+    let gone = s.r.thread(id)
+    let step: Vec<Change> = []
+    for n in s.r.notes { if gone.contains(n.id) { step.push(Change { before: .Some(n.clone()), after: .None }) } }
+    if gone.contains(s.r.chosen) { s.r.chosen = "" }
+    s.change(move step)
+}
+
+/// Replaces every note as one step, for importing.
+pub fn State.replace_notes(mut s: State, next: Vec<papercut.Note>) {
+    let step: Vec<Change> = []
+    for n in s.r.notes {
+        let after: Option<papercut.Note> = .None
+        for m in next { if m.id == n.id { after = .Some(m.clone()) } }
+        if after is .Some(a) && std.json.encode(a) == std.json.encode(n) { continue }
+        step.push(Change { before: .Some(n.clone()), after: move after })
+    }
+    for m in next { if s.r.note_at(m.id) is .None { step.push(Change { before: .None, after: .Some(m.clone()) }) } }
+    s.change(move step)
+}
+
+pub fn State.undo(mut s: State, back: bool) {
+    let steps = if back { s.r.past.len() } else { s.r.future.len() }
+    if steps == 0 { return }
+    let popped: Vec<Change> = if back { s.r.past.pop() ?? [] } else { s.r.future.pop() ?? [] }
+    apply(mut s.r, popped, !back)
+    if back { s.r.future.push(move popped) } else { s.r.past.push(move popped) }
+    s.r.burst = ""
+    if s.r.note_at(s.r.chosen) is .None { s.r.chosen = "" }
+    s.saved_soon()
+}
+
+priv fn State.saved_soon(mut s: State) {
+    let count = s.r.notes.len()
+    for e in mut s.entries { if e.id == s.r.id { e.notes = count } }
+    s.unsaved = true
+    for t in s.todo { if t is .SaveNotes { return } }
+    s.todo.push(.SaveNotes)
+}
+
+priv fn apply(mut r: Reader, step: Vec<Change>, forward: bool) {
+    for c in step {
+        let (from, to) = if forward { (c.before.clone(), c.after.clone()) } else { (c.after.clone(), c.before.clone()) }
+        if from is .Some(n) {
+            r.touch(n.page)
+            if to is .None { if r.note_at(n.id) is .Some(i) { let _ = try r.notes.remove(i) } }
+        }
+        if move to is .Some(n) {
+            r.touch(n.page)
+            let at = r.note_at(n.id)
+            if at is .Some(i) { r.notes[i] = move n } else { r.notes.push(move n) }
+        }
+    }
+    r.arrange()
+}
+
+pub fn Reader.touch(mut r: Reader, page: u64) { if page < r.revs.len() { r.revs[page] += 1 } }
+
+/// Works out the panel's lines: threads in reading order, filtered, with closed ones folded.
+pub fn Reader.arrange(mut r: Reader) {
+    let tops: Vec<u64> = []
+    for i in 0..r.notes.len() {
+        let n = r.notes[i]
+        if (n.parent_id.is_empty() || r.note_at(n.parent_id) is .None) && r.passes(i) { tops.push(i) }
+    }
+    let notes = r.notes.clone()
+    tops.sort_by { a, b => reading_order(notes[a], notes[b]) }
+    let rows: Vec<NoteRow> = []
+    for t in tops { lay_thread(r, t, 0, mut rows) }
+    r.rows = move rows
+}
+
+priv fn lay_thread(r: Reader, at: u64, depth: u64, mut rows: Vec<NoteRow>) {
+    let replies: Vec<u64> = []
+    for i in 0..r.notes.len() { if r.notes[i].parent_id == r.notes[at].id && i != at { replies.push(i) } }
+    let notes = r.notes.clone()
+    replies.sort_by { a, b => std.text.cmp(notes[a].created_at, notes[b].created_at) }
+    let count = replies.len()
+    rows.push(NoteRow { at, depth, replies: count })
+    if depth > 30 || r.closed.contains(r.notes[at].id) { return }
+    for i in replies { lay_thread(r, i, depth + 1, mut rows) }
+}
+
+priv fn reading_order(a: papercut.Note, b: papercut.Note) -> std.Ordering {
+    if a.page != b.page { return if a.page < b.page { .Less } else { .Greater } }
+    let ta = if a.rect.len() == 4 { a.rect[3] } else { 0.0 }
+    let tb = if b.rect.len() == 4 { b.rect[3] } else { 0.0 }
+    if ta != tb { return if ta > tb { .Less } else { .Greater } }
+    std.text.cmp(a.created_at, b.created_at)
+}
+
+/// Whether a thread shows: its first note has the wanted kind and colour, and some note in it the words.
+priv fn Reader.passes(r: Reader, at: u64) -> bool {
+    let n = r.notes[at]
+    if !r.only_kind.is_empty() && n.kind != r.only_kind { return false }
+    if !r.only_color.is_empty() && n.color != r.only_color { return false }
+    let want = r.only_text.trim().lower()
+    if want.is_empty() { return true }
+    for id in r.thread(n.id) {
+        if r.note_at(id) is .Some(i) {
+            let all = "${r.notes[i].content}\n${r.notes[i].selected_text}"
+            if all.lower().contains(want) { return true }
+        }
+    }
+    false
+}
+
+/// The note under a point in PDF space: the smallest one when several overlap.
+pub fn Reader.hit_note(r: Reader, page: u64, x: f64, y: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_area = 1.0e18
+    for i in 0..r.notes.len() {
+        let n = r.notes[i]
+        if n.page != page || n.rect.len() != 4 { continue }
+        let inside = if n.quads.is_empty() { holds(n.rect, x, y, 3.0) } else { any_quad(n.quads, x, y) }
+        let area = (n.rect[2] - n.rect[0]) * (n.rect[3] - n.rect[1])
+        if inside && area < best_area { best = .Some(i); best_area = area }
+    }
+    best
+}
+
+priv fn holds(r: Vec<f64>, x: f64, y: f64, pad: f64) -> bool { x >= r[0] - pad && x <= r[2] + pad && y >= r[1] - pad && y <= r[3] + pad }
+
+priv fn any_quad(quads: Vec<Vec<f64>>, x: f64, y: f64) -> bool {
+    for q in quads { if q.len() == 8 && holds(bounds_of(q), x, y, 1.0) { return true } }
+    false
+}
+
+/// The box around x and y pairs: left, bottom, right, top.
+pub fn bounds_of(points: Vec<f64>) -> Vec<f64> {
+    let b: Vec<f64> = [1.0e18, 1.0e18, -1.0e18, -1.0e18]
+    let i: u64 = 0
+    while i + 1 < points.len() {
+        b[0] = std.num.min(b[0], points[i]); b[1] = std.num.min(b[1], points[i + 1])
+        b[2] = std.num.max(b[2], points[i]); b[3] = std.num.max(b[3], points[i + 1])
+        i += 2
+    }
+    b
+}
+
+/// Shifts everything a drawing is made of.
+pub fn move_note(mut n: papercut.Note, dx: f64, dy: f64) {
+    for i in 0..n.rect.len() { n.rect[i] += if i % 2 == 0 { dx } else { dy } }
+    for k in 0..n.strokes.len() { for i in 0..n.strokes[k].len() { n.strokes[k][i] += if i % 2 == 0 { dx } else { dy } } }
+}

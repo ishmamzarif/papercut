@@ -1,0 +1,8 @@
+/// Papercut's document logic: no host access, shared by the browser and macOS apps.
+Package {
+    name: "papercut"
+    src: "."
+    caps: []
+    deps: [Dep { name: "pdf", source: .Blood, caps: [] }]
+    test_caps: [.Fs, .Env]
+}

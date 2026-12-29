@@ -1,0 +1,92 @@
+%PDF-1.7
+%ÅÅÅÅ
+
+1 0 obj
+<<
+/Type /Pages
+/Kids [ 4 0 R ]
+/Count 1
+>>
+endobj
+
+2 0 obj
+<<
+/Type /Catalog
+/Pages 1 0 R
+/AcroForm <<
+/Fields [ 6 0 R ]
+/SigFlags 3
+>>
+>>
+endobj
+
+3 0 obj
+<<
+/Producer <FEFF00500061007000650072006300750074002000660069007800740075007200650073>
+/ModDate (D:20260102030405Z)
+/Creator <FEFF00660069007800740075007200650073002E006D006A0073>
+/CreationDate (D:20260102030405Z)
+/Title <FEFF005300690067006E00650064>
+/Author <FEFF00500061007000650072006300750074002000660069007800740075007200650073>
+>>
+endobj
+
+4 0 obj
+<<
+/Type /Page
+/Parent 1 0 R
+/Resources <<
+/Font <<
+>>
+/XObject <<
+>>
+/ExtGState <<
+>>
+>>
+/MediaBox [ 0 0 300 200 ]
+/Annots [ 6 0 R ]
+>>
+endobj
+
+5 0 obj
+<<
+/Type /Sig
+/Filter /Adobe.PPKLite
+/SubFilter /adbe.pkcs7.detached
+/ByteRange [ 0 10 20 30 ]
+/Contents <00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000>
+>>
+endobj
+
+6 0 obj
+<<
+/Type /Annot
+/P 4 0 R
+/Subtype /Widget
+/FT /Sig
+/T (sig1)
+/V 5 0 R
+/Rect [ 20 20 120 60 ]
+>>
+endobj
+
+xref
+0 7
+0000000000 65535 f 
+0000000016 00000 n 
+0000000076 00000 n 
+0000000172 00000 n 
+0000000527 00000 n 
+0000000680 00000 n 
+0000000935 00000 n 
+
+trailer
+<<
+/Size 7
+/Root 2 0 R
+/Info 3 0 R
+>>
+
+startxref
+1047
+%%EOF

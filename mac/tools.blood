@@ -1,0 +1,338 @@
+/// The compress page and the merge and extract board.
+namespace papercut_mac
+
+/// PDF dates such as D:20261229150405Z, as people write them.
+pub fn readable(value: str) -> str {
+    let b = std.bytes.of_str(value)
+    if !value.starts_with("D:") || b.len() < 10 { return value.clone() }
+    for i in 2..10u64 { if b[i] < '0' || b[i] > '9' { return value.clone() } }
+    let out = "${value[2..6]}-${value[6..8]}-${value[8..10]}"
+    if b.len() >= 14 { out.push(", ${value[10..12]}:${value[12..14]}") }
+    out
+}
+
+fn total(items: Vec<papercut.Item>) -> u64 {
+    let n: u64 = 0
+    for i in items { n += i.bytes }
+    n
+}
+
+fn of_kind(r: papercut.Report, kind: str) -> Vec<papercut.Item> {
+    let out: Vec<papercut.Item> = []
+    for i in r.removed {
+        let extra = i.kind == "info" || i.kind == "xmp" || i.kind == "thumbnail" || i.kind == "editor"
+        if (kind.is_empty() && !extra) || i.kind == kind { out.push(i.clone()) }
+    }
+    out
+}
+
+/// Words on the left, a size on the right, in a column of a readable width.
+fn fact(mut v: ui.View<Msg>, l: Look, at: u64, words: str, size: str, bad: bool) {
+    v.col_ix(at, ui.Box { max_w: 760.0 }) { mut v =>
+        v.row("row", ui.Box { gap: 16.0, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+            v.text_box("words", words, .Fill, .Hug, l.t_body)
+            v.text("size", size, if bad { l.t_red } else { l.t_help })
+        }
+        rule(mut v, l, "line")
+    }
+}
+
+pub fn compress(mut v: ui.View<Msg>, l: Look, s: State) {
+    page(mut v, l, "compress", "Compress", "Makes a smaller copy without touching the quality of text or images, and tells you exactly what was taken out.") { mut v =>
+        let c = s.c
+        if c.stage == .Choose { drop_zone(mut v, l, "choose", "Choose a PDF to compress", "Or pick Compress from any document in your library.", "Choose a PDF"); return }
+        v.row("file", ui.Box { justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("name", short(c.name, 60), l.t_heading)
+                v.text("facts", "${plural(c.pages, "page")}, ${papercut.format_bytes(c.size)}", l.t_help)
+            }
+            if c.stage != .Working && c.stage != .Checking { button(mut v, l, "other", "Choose another", .Quiet, true, .Fresh) }
+        }
+        match c.stage {
+            .Choose => {}
+            .Reading => progress(mut v, l, "progress", "Looking at what is inside", c.share)
+            .Working | .Checking => {
+                progress(mut v, l, "progress", if c.stage == .Working { "Repacking" } else { "Comparing every page with the original" }, c.share)
+                button(mut v, l, "stop", "Stop", .Plain, true, .Stop)
+            }
+            .Ready => if c.seen is .Some(seen) { choices(mut v, l, s, seen) }
+            .Failed => {
+                warning(mut v, l, "why", c.error)
+                check_list(mut v, l, c.checks)
+                if c.seen is .Some(_) { button(mut v, l, "back", "Back to options", .Plain, true, .Again) }
+            }
+            .Finished => if c.result is .Some(r) {
+                if c.result_id.is_empty() {
+                    stamp(mut v, l, "stamp", "ALREADY TIGHT", true)
+                    v.col("words", ui.Box { max_w: 760.0 }) { mut v => say(mut v, "why", "The repacked copy came out at ${papercut.format_bytes(r.output_bytes)}, no smaller than the ${papercut.format_bytes(r.input_bytes)} you have, so there is nothing to save. Your file is as compact as Papercut can make it without losing quality.", l.t_lead) }
+                    button(mut v, l, "back", "Back to options", .Plain, true, .Again)
+                } else { result(mut v, l, c, r) }
+            }
+        }
+    }
+}
+
+fn choice(mut v: ui.View<Msg>, l: Look, key: str, title: str, help: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { l.raise } else { ui.Color.clear() }), border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { l.red } else { l.line_strong }), hover_border: .Some(if on { l.red } else { l.faint }), pad: ui.Insets.all(if on { 16.0 } else { 17.0 }) })
+    v.col(key, ui.Box { style: st, gap: 5.0 }) { mut v =>
+        v.on_click(move msg)
+        v.describe_radio(on)
+        v.text("title", title, l.t_strong)
+        say(mut v, "help", help, l.t_help)
+    }
+}
+
+fn choices(mut v: ui.View<Msg>, l: Look, s: State, seen: papercut.Report) {
+    let c = s.c
+    if seen.signed { warning(mut v, l, "signed", "This PDF is digitally signed. Any compressed copy will have an invalid signature. Keep the original if the signature matters.") }
+    v.row("modes", ui.Box { gap: 14.0 }) { mut v =>
+        choice(mut v, l, "lossless", "Lossless", "Repacks the file and drops only leftovers no page uses.", !c.maximum, .Mode(false))
+        choice(mut v, l, "maximum", "Maximum", "Also removes hidden information you choose below. Pages look the same.", c.maximum, .Mode(true))
+    }
+    section(mut v, l, "losses", "What this file would lose") { mut v =>
+        let left = of_kind(seen, "")
+        v.col("leftovers", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("title", if left.is_empty() { "Leftovers: none in this file" } else { "Leftovers: ${plural(left.len(), "item")}, ${papercut.format_bytes(total(left))}" }, l.t_strong)
+            say(mut v, "help", "Old versions and parts nothing refers to any more. They go in both modes.", l.t_help)
+            if !left.is_empty() { button(mut v, l, "items", if c.open_items { "Hide the list" } else { "List every item" }, .Quiet, true, .Items) }
+            if c.open_items { items(mut v, l, left) }
+        }
+        if !c.maximum { say(mut v, "stay", "The title, author and all other information stay in.", l.t_help); return }
+        let extras: [(str, str, str, bool); 4] = [
+            ("info", "Document properties", "The title, author, dates and the app that made the file.", c.options.drop_info),
+            ("xmp", "XMP metadata", "A second, longer copy of the properties, sometimes with an editing history.", c.options.drop_xmp),
+            ("thumbnail", "Built-in thumbnails", "Small page pictures. PDF apps draw their own.", c.options.drop_thumbnails),
+            ("editor", "Private editing data", "What a design app stored for itself. Without it, that app may no longer reopen the file for full editing.", c.options.drop_editor),
+        ]
+        for (kind, title, what, on) in extras {
+            let these = of_kind(seen, kind)
+            let has = !these.is_empty()
+            v.col(kind, ui.Box { gap: 4.0 }) { mut v =>
+                tick(mut v, l, "tick", if has { "$title: ${papercut.format_bytes(total(these))}" } else { "$title: none in this file" }, on && has, has, .Option(kind.clone()))
+                v.col("more", ui.Box { pad: ui.Insets { left: 26.0 }, gap: 3.0, max_w: 780.0 }) { mut v =>
+                    say(mut v, "what", what, l.t_help)
+                    if kind == "info" {
+                        for i in 0..these.len() {
+                            v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
+                                v.text_box("name", these[i].label, fixed(170.0), .Hug, l.t_soft)
+                                v.text_box("value", if these[i].detail.is_empty() { "empty" } else { readable(these[i].detail) }, .Fill, .Hug, l.t_body)
+                            }
+                        }
+                    }
+                    if kind == "editor" && has {
+                        let who: Vec<str> = []
+                        for i in these { if !i.detail.is_empty() && !who.contains(i.detail) { who.push(i.detail.clone()) } }
+                        say(mut v, "who", "Stored by ${if who.is_empty() { "an unnamed app" } else { std.text.join(who, ", ") }}.", l.t_body)
+                    }
+                    if kind == "thumbnail" && has { say(mut v, "count", "${plural(these.len(), "part")}.", l.t_body) }
+                    if kind == "xmp" && !seen.xmp.is_empty() {
+                        button(mut v, l, "read", if c.open_xmp { "Hide it" } else { "Read it" }, .Quiet, true, .Xmp)
+                        if c.open_xmp { say(mut v, "text", seen.xmp, l.t_help) }
+                    }
+                }
+            }
+        }
+    }
+    button(mut v, l, "go", "Compress", .Primary, true, .Start)
+}
+
+/// How many single lines a list shows before it is summed up; the saved report always has them all.
+const MOST_ITEMS: u64 = 200
+
+fn items(mut v: ui.View<Msg>, l: Look, list: Vec<papercut.Item>) {
+    v.col("list", ui.Box {}) { mut v =>
+        for i in 0..std.num.min(list.len(), MOST_ITEMS) {
+            let words = list[i].label.clone()
+            if !list[i].detail.is_empty() { words.push(": ${readable(list[i].detail)}") }
+            if list[i].kind == "leftover" { words.push(", not used by anything") }
+            fact(mut v, l, i, words, papercut.format_bytes(list[i].bytes), false)
+        }
+        if list.len() > MOST_ITEMS { v.text("rest", "${list.len() - MOST_ITEMS} more are in the full report.", l.t_help) }
+    }
+}
+
+fn check_list(mut v: ui.View<Msg>, l: Look, checks: Vec<Check>) {
+    v.col("checks", ui.Box {}) { mut v => for i in 0..checks.len() { fact(mut v, l, i, checks[i].name, checks[i].detail, !checks[i].ok) } }
+}
+
+fn result(mut v: ui.View<Msg>, l: Look, c: Compress, r: papercut.Report) {
+    let saved = r.input_bytes - std.num.min(r.output_bytes, r.input_bytes)
+    let permille = saved * 1000 / std.num.max(r.input_bytes, 1)
+    v.row("sizes", ui.Box { gap: 28.0, align: .Center }) { mut v =>
+        v.text("big", if permille < 100 { "−${permille / 10}.${permille % 10}%" } else { "−${(permille + 5) / 10}%" }, l.t_title)
+        v.col("words", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            v.text("sizes", "${papercut.format_bytes(r.input_bytes)} → ${papercut.format_bytes(r.output_bytes)}", l.t_strong)
+            v.text("saved", "${papercut.format_bytes(saved)} saved", l.t_help)
+        }
+        stamp(mut v, l, "stamp", "CHECKED", true)
+    }
+    v.row("acts", ui.Box { gap: 10.0 }) { mut v =>
+        button(mut v, l, "save", "Save the smaller PDF", .Primary, true, .SaveResult)
+        button(mut v, l, "open", "Open it", .Plain, true, .OpenResult)
+        button(mut v, l, "again", "Change options", .Plain, true, .Again)
+    }
+    section(mut v, l, "removed", "Removed for good") { mut v =>
+        if r.removed.is_empty() { say(mut v, "none", "Nothing. Every part of the original is still in the file.", l.t_help) }
+        items(mut v, l, r.removed)
+    }
+    let p = r.repacked
+    section(mut v, l, "repacked", "Repacked, nothing lost") { mut v =>
+        fact(mut v, l, 0, "${p.streams_recompressed} of ${plural(p.streams_total, "data stream")} packed tighter", "${papercut.format_bytes(p.stream_bytes_saved)} saved", false)
+        fact(mut v, l, 1, "${p.duplicates_merged} identical ${if p.duplicates_merged == 1 { "copy" } else { "copies" }} merged", "${papercut.format_bytes(p.duplicate_bytes_saved)} saved", false)
+        fact(mut v, l, 2, "${plural(p.objects_packed, "small object")} packed together", "", false)
+    }
+    let k = r.kept
+    section(mut v, l, "kept", "Kept and checked") { mut v =>
+        say(mut v, "how", "The new file was opened again and compared with the original.", l.t_help)
+        check_list(mut v, l, c.checks)
+        v.col("inside", ui.Box { max_w: 760.0 }) { mut v => say(mut v, "text", "Still inside: ${plural(k.fonts, "font")}, ${plural(k.images, "image")}, ${plural(k.links, "link")}, ${plural(k.annotations, "annotation")}, ${plural(k.bookmarks, "bookmark")}, ${plural(k.form_fields, "form field")}, ${plural(k.attachments, "attachment")}.", l.t_help) }
+        v.row("acts", ui.Box { gap: 10.0 }) { mut v =>
+            button(mut v, l, "copy", "Copy the report", .Plain, true, .ReportCopy)
+            button(mut v, l, "save", "Save the report", .Plain, true, .ReportSave)
+        }
+    }
+}
+
+pub fn board(mut v: ui.View<Msg>, l: Look, s: State) {
+    let merge = s.route == .Merge
+    let b = s.board
+    page(mut v, l, "board", if merge { "Merge" } else { "Extract and splice" }, if merge { "Join PDFs, or parts of them, into one file. Drag pages into any order." } else { "Pull pages out, leave pages out, reorder them, or split a file into several." }) { mut v =>
+        if b.sources.is_empty() {
+            drop_zone(mut v, l, "choose", if merge { "Choose the PDFs to merge" } else { "Choose a PDF to cut up" }, "Or pick ${if merge { "Merge" } else { "Extract" }} from any document in your library. Your files are never changed.", "Choose PDFs")
+            if !b.error.is_empty() { warning(mut v, l, "error", b.error) }
+            return
+        }
+        section(mut v, l, "files", "Files") { mut v =>
+            for i in 0..b.sources.len() { source_row(mut v, l, b, i, s.w) }
+            say(mut v, "help", "“Use these” replaces the pages taken from that file. “Add pages” puts them at the end as well, so pages can appear twice.", l.t_help)
+            v.row("acts", ui.Box { gap: 10.0 }) { mut v =>
+                button(mut v, l, "more", "Add another PDF", .Plain, true, .ChooseFiles)
+                button(mut v, l, "fresh", "Start over", .Quiet, true, .Fresh)
+            }
+        }
+        if !b.error.is_empty() { warning(mut v, l, "error", b.error) }
+        section(mut v, l, "pages", "Pages, in the order they will have") { mut v =>
+            let some = !b.chosen.is_empty()
+            v.row("acts", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                icon(mut v, l, "left", "arrow.left", "Move chosen pages earlier", false, some, .Shove(-1))
+                icon(mut v, l, "right", "arrow.right", "Move chosen pages later", false, some, .Shove(1))
+                icon(mut v, l, "turn", "rotate.right", "Turn chosen pages", false, some, .TurnTiles)
+                icon(mut v, l, "twice", "plus.square.on.square", "Duplicate chosen pages", false, some, .Twice)
+                icon(mut v, l, "drop", "trash", "Leave out chosen pages", false, some, .KeepTaps(false))
+                icon(mut v, l, "undo", "arrow.uturn.backward", "Undo", false, !b.undo.is_empty(), .BoardUndo)
+                button(mut v, l, "keep", "Keep only these", .Quiet, some, .KeepTaps(true))
+                button(mut v, l, "clear", "Choose none", .Quiet, some, .ClearTaps)
+                v.text("count", if some { "${b.chosen.len()} of ${b.tiles.len()} chosen" } else { plural(b.tiles.len(), "page") }, l.t_help)
+            }
+            tiles(mut v, l, s)
+            say(mut v, "help", "Click a page to choose it, hold ⌘ to choose several, and drag to move them.", l.t_help)
+        }
+        section(mut v, l, "make", "New file") { mut v =>
+            v.row("split", ui.Box { gap: 24.0, align: .Center }) { mut v =>
+                tabs(mut v, l, "how", [("One file", b.split == 0), ("Split into several", b.split != 0)]) { i => .Split(if i == 0 { 0 } else { 10 }) }
+            }
+            if b.split != 0 {
+                v.row("each", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    v.text("label", "Pages in each", l.t_body)
+                    input(mut v, l, "count", "10", b.split_text, fixed(80.0), { move t => .SplitText(move t) })
+                    v.text("makes", "makes ${plural(b.files().len(), "file")}", l.t_help)
+                }
+            }
+            button(mut v, l, "build", if b.busy { "Working…" } else if merge { "Merge" } else { "Create" }, .Primary, !b.busy && !b.tiles.is_empty(), .Build)
+            for made in b.built {
+                v.row(made.id, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("name", short(made.name, 48), l.t_strong)
+                        v.text("facts", "${plural(made.pages, "page")}, ${papercut.format_bytes(made.size)}", l.t_help)
+                    }
+                    button(mut v, l, "save", "Save", .Primary, true, .SaveBuilt(made.id.clone()))
+                    button(mut v, l, "open", "Open", .Plain, true, .Open(made.id.clone()))
+                }
+            }
+            for i in 0..b.notes.len() { v.col_ix(i, ui.Box { max_w: 760.0 }) { mut v => say(mut v, "note", b.notes[i], l.t_help) } }
+        }
+    }
+}
+
+fn source_row(mut v: ui.View<Msg>, l: Look, b: Board, i: u64, w: f32) {
+    let f = b.sources[i].clone()
+    v.col_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            icon(mut v, l, "up", "arrow.up", "Move ${f.name} up", false, i > 0, .MoveSource { source: i, way: -1 })
+            icon(mut v, l, "down", "arrow.down", "Move ${f.name} down", false, i + 1 < b.sources.len(), .MoveSource { source: i, way: 1 })
+            v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+                let mark = if b.sources.len() > 1 { "${letter(i)}  " } else { "" }
+                v.text("name", "$mark${short(f.name, std.num.clamp(((w - SIDE_W - 600.0) / 8.6).to_u64(), 14, 60))}", l.t_strong)
+                v.text("pages", plural(f.pages, "page"), l.t_help)
+            }
+            input(mut v, l, "range", "1-10, 25, 40-45", f.range, fixed(170.0), { move t => .Range { source: i, text: move t } })
+            v.on_key(.Enter, ui.Mods {}, .UseRange { source: i, add: false })
+            button(mut v, l, "use", "Use these", .Plain, true, .UseRange { source: i, add: false })
+            button(mut v, l, "add", "Add pages", .Quiet, true, .UseRange { source: i, add: true })
+            icon(mut v, l, "remove", "xmark", "Remove ${f.name}", false, true, .DropSource(i))
+        }
+        rule(mut v, l, "below")
+    }
+}
+
+/// The pages, drawn only where they can be seen.
+fn tiles(mut v: ui.View<Msg>, l: Look, s: State) {
+    let b = s.board
+    let st = v.style(ui.Style { bg: .Some(l.desk), clip_children: true })
+    let rows = b.list.len()
+    let tall = std.num.min(BOARD_H, TILE_H * std.num.max(rows, 1).to_f32())
+    let room = BOARD_H
+    v.stack("tiles", ui.Box { style: st, h: fixed(tall) }) { mut v =>
+        if b.tiles.is_empty() { v.text("none", "No pages are left. Undo, or use pages from a file above.", l.t_help); return }
+        let at = b.list.shown()
+        v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+            for r in at.first..at.end {
+                v.row_ix(r, ui.Box { h: fixed(TILE_H) }) { mut v =>
+                    for i in r * b.columns..std.num.min((r + 1) * b.columns, b.tiles.len()) { tile(mut v, l, s, i) }
+                }
+            }
+        }
+    }
+    if rows.to_f32() * TILE_H > room {
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => match e.kind { .Wheel { dy, .. } => .Send(.BoardScroll(dy)), _ => .Pass } }
+    }
+}
+
+fn tile(mut v: ui.View<Msg>, l: Look, s: State, i: u64) {
+    let b = s.board
+    let t = b.tiles[i]
+    let from = b.sources[t.source].clone()
+    let on = b.chosen.contains(t.key)
+    let held = b.held == t.key
+    let st = v.style(ui.Style { bg: .Some(if on { l.press } else { ui.Color.clear() }), border_w: 2.0, border: .Some(if on { l.red } else { ui.Color.clear() }), hover_border: .Some(if on { l.red } else { l.line_strong }), pad: ui.Insets.all(8.0), opacity: if held && b.to is .Some(_) { 0.5 } else { 1.0 } })
+    v.col("k${t.key}", ui.Box { style: st, w: fixed(TILE_W), h: fixed(TILE_H), align: .Center, justify: .SpaceBetween }) { mut v =>
+        // The red line shows where a dragged page would land.
+        if b.to == .Some(i) || (b.to == .Some(b.tiles.len()) && i + 1 == b.tiles.len()) {
+            let x: f32 = if b.to == .Some(i) { 0.0 } else { TILE_W - 4.0 }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, 4.0, TILE_H), fill: l.red })
+        }
+        v.on_click(.Tap { key: t.key, more: false })
+        v.describe_click_label("Page ${t.page + 1} of ${from.name}, place ${i + 1}${if on { ", chosen" } else { "" }}")
+        let image = s.picture_of(from.handle, t.page, t.turn, false)
+        let (w, h) = s.tile_size(from.handle, t)
+        let paper = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
+        v.col("frame", ui.Box { h: fixed(146.0), align: .Center, justify: .Center }) { mut v => v.image_styled("page", ui.Size { w: w * 0.84, h: h * 0.84 }, image, paper) }
+        v.text("n", if b.sources.len() > 1 { "${letter(t.source)} ${t.page + 1}" } else { "${t.page + 1}" }, l.t_soft)
+    }
+    let key = t.key
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)) { move e =>
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(.Grab(key)),
+            .Move => if held { .Send(.Haul { x: e.x, y: e.y }) } else { .Pass },
+            .Up { button: .Left } => if held { .Send(.LetGo { more: e.mods.cmd || e.mods.shift }) } else { .Pass },
+            .Cancel => .Send(.Grab(0)),
+            _ => .Pass,
+        }
+    }
+}
+
+/// Files on the board are lettered in order, as the list above the pages shows them.
+fn letter(i: u64) -> str {
+    let one: Vec<u8> = [('A' + (i % 26)).to_u8()]
+    std.text.from_utf8_lossy(one.view_of())
+}

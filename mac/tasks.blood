@@ -1,0 +1,547 @@
+/// Carries out what updates asked for. The only part of the app that reads files, draws pages or
+/// runs the engine. Long work is done a little each turn, so the window stays responsive.
+namespace papercut_mac
+
+/// What long work is going on, and what it holds.
+pub struct Bench {
+    pub dir: str
+    /// PDFKit's handles for the files on the board, to close the ones it lets go.
+    priv held: Vec<u64> = []
+    /// When the notice on show appeared.
+    priv notice: str = ""
+    priv notice_since: u64 = 0
+    /// When the page being read was last written down.
+    priv kept_page: u64 = 0
+    priv optimizer: Option<papercut.Optimizer> = .None
+    priv dry: bool = false
+    /// The original and its smaller copy while they are being compared.
+    priv before: u64 = 0
+    priv after: u64 = 0
+    priv at: u64 = 0
+    priv wrong: Vec<u32> = []
+    priv output: Vec<u8> = []
+    priv files: Vec<Vec<Tile>> = []
+}
+
+const STEP: u64 = 1_000_000
+priv const TURN_NS: u64 = 12_000_000
+
+/// Runs everything queued. Returns whether there was anything, so the window is drawn again.
+pub fn run_tasks(mut s: State, mut b: Bench) -> bool needs { Kit, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    let todo = std.mem.replace(mut s.todo, [])
+    let any = !todo.is_empty()
+    for t in move todo { run_task(mut s, mut b, move t) }
+    any
+}
+
+priv fn run_task(mut s: State, mut b: Bench, move t: Task) needs { Kit, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    match move t {
+        .ChooseFiles => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Open"), allows_multiple: true, allowed_extensions: ["pdf"] }) catch { _ => { s.notice = "The Open panel did not appear. Drop the file on this window instead."; .None } }
+            if move picked is .Some(paths) { take(mut s, mut b, paths) }
+        }
+        .Take(paths) => take(mut s, mut b, paths)
+        .Open { id, note } => open_entry(mut s, b, id, note)
+        .CloseReader => close_reader(mut s)
+        .Unlock => {
+            if Kit.unlock(s.r.handle, std.bytes.of_str(s.r.password).view_of()) == 0 { s.r.wrong_password = true } else { s.r.locked = false; fill_reader(mut s) }
+            // The password is used once and not kept.
+            s.r.password = ""
+        }
+        .SaveNotes => save_notes(mut s, b)
+        .SaveSettings => if !write_text("${b.dir}/settings.json", std.json.encode(s.settings)) { s.notice = "The settings could not be saved. Is the disk full?" }
+        .LoadEverything => {
+            s.everything = []
+            for e in s.entries { if e.notes > 0 && read_notes(b.dir, e.id) is .Some(f) { s.everything.push(f.clone()) } }
+        }
+        .Select { page, x0, y0, x1, y1, mode } => {
+            let h = s.r.handle
+            let raw = ask({ mut out => Kit.select(h, page, x0, y0, x1, y1, mode, mut out) })
+            let (rows, text) = parse_boxes(raw)
+            let lines = [l.1.clone() for l in rows]
+            s.r.selection = if lines.is_empty() || text.trim().is_empty() { .None } else { .Some(Selection { page, lines: move lines, text: move text }) }
+            if mode != 0 && s.r.tool.marks_text() { let kind = s.r.tool.kind(); s.mark(kind) }
+        }
+        .Finish { .. } => { let kind = s.r.tool.kind(); s.mark(kind) }
+        .Link { page, x, y } => {
+            let h = s.r.handle
+            let to = ask({ mut out => Kit.link(h, page, x, y, mut out) })
+            if to.starts_with("p") { s.r.go_to(std.num.parse_u64(to[1..to.len()]) ?? page, 0.0) }
+            if to.starts_with("uhttp") || to.starts_with("umailto:") { open_url(mut s, to[1..to.len()].clone()) }
+        }
+        .Url(url) => open_url(mut s, url)
+        .Copy(text) => { let _ = Kit.copy(std.bytes.of_str(text).view_of()) }
+        .Reveal(id) => ui.desktop.reveal_file(file_path(b.dir, id)) catch { _ => s.notice = "Finder could not show the file." }
+        .ShowFolder => ui.desktop.reveal_file("${b.dir}/library.json") catch { _ => s.notice = "Finder could not show the folder." }
+        .SaveCopy(id) => {
+            let .Some(e) = s.entry(id) else { return }
+            let bytes = std.sys.Fs.read(file_path(b.dir, id)) catch { _ => { s.notice = "${e.name} is missing from the library folder."; return } }
+            save_as(mut s, e.name, "pdf", bytes)
+        }
+        .Remove(id) => remove(mut s, b, id)
+        .RemoveEverything => {
+            b.drop_work()
+            s.notice = ""
+            for id in [e.id.clone() for e in s.entries] { remove(mut s, b, id) }
+            // Then whatever the list does not know of, such as files from a list that was damaged.
+            for part in ["files", "notes", "work"] {
+                let found = std.sys.Fs.list("${b.dir}/$part") catch { _ => { s.notice = "The $part folder could not be read, so some files may be left in it."; continue } }
+                for f in found { std.sys.Fs.remove("${b.dir}/$part/${f.name}") catch { _ => s.notice = "${f.name} could not be deleted from the $part folder." } }
+            }
+            let old = "${b.dir}/library.json.damaged"
+            if exists(old) { std.sys.Fs.remove(old) catch { _ => s.notice = "library.json.damaged could not be deleted." } }
+            s.board = Board { list: empty_list() }
+            s.c = Compress { options: LOSSLESS, seen: .None, result: .None }
+            if s.entries.is_empty() { s.everything = [] }
+            if s.entries.is_empty() && s.notice.is_empty() { s.notice = "Every document and note is deleted from this Mac." }
+        }
+        .ImportNotes => import_notes(mut s)
+        .ExportNotes => {
+            let f = note_file(s)
+            save_as(mut s, "${stem_of(s.r.name)}.notes.json", "json", std.bytes.of_str(std.json.encode_pretty(f)))
+        }
+        .ExportText => {
+            let f = note_file(s)
+            save_as(mut s, "${stem_of(s.r.name)} notes.md", "md", std.bytes.of_str(f.to_markdown()))
+        }
+        .SaveAnnotated => save_annotated_copy(mut s, b)
+        .Look(id) => look(mut s, mut b, id)
+        .Start => start(mut s, mut b)
+        .Stop => {
+            b.drop_work()
+            s.c.stage = .Ready
+            s.notice = "Stopped. Your file is unchanged."
+        }
+        .ReportCopy => if s.c.result is .Some(r) { let _ = Kit.copy(std.bytes.of_str(r.to_text(s.c.name)).view_of()); s.notice = "The report is on the clipboard." }
+        .ReportSave => if s.c.result is .Some(r) {
+            let text = r.to_text(s.c.name)
+            save_as(mut s, "${stem_of(s.c.name)} compression report.txt", "txt", std.bytes.of_str(text))
+        }
+        .AddSource(id) => add_source(mut s, b, id)
+        .Build => { b.files = s.board.files(); s.board.built = []; s.board.notes = [] }
+    }
+}
+
+priv fn open_url(mut s: State, url: str) needs { ui.desktop.Host } {
+    ui.desktop.open_url(url) catch { _ => s.notice = "Your browser could not be opened." }
+}
+
+/// Asks where to put a new file. The library's own copy is never what gets written to.
+priv fn save_as(mut s: State, name: str, ext: str, bytes: Vec<u8>) needs { ui.desktop.Host, std.sys.Fs } {
+    let to = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(clean_name(name)), allowed_extensions: [ext.clone()] }) catch { _ => { s.notice = "The Save panel did not appear, so nothing was saved."; .None } }
+    let .Some(path) = to else { return }
+    s.notice = if write_file(path, bytes) { "Saved ${base_name(path)}." } else { "${base_name(path)} could not be saved there." }
+}
+
+/// Small upkeep after every turn: closes files the board let go, saves a changed list, and takes
+/// down a notice that has been up for a while.
+pub fn tidy(mut s: State, mut b: Bench) needs { Kit, std.sys.Fs, std.sys.Clock } {
+    let live = [f.handle for f in s.board.sources]
+    for h in b.held { if !live.contains(h) { s.forget_pictures(h); Kit.close(h) } }
+    b.held = move live
+    let now = std.sys.Clock.now()
+    if !s.r.id.is_empty() && now - b.kept_page > 3_000_000_000 {
+        b.kept_page = now
+        let page = s.r.page
+        for e in mut s.entries { if e.id == s.r.id && e.page != page { e.page = page; s.unsaved = true } }
+    }
+    if s.unsaved { save_library(mut s, b.dir) }
+    if s.notice != b.notice { b.notice = s.notice.clone(); b.notice_since = now }
+    if !s.notice.is_empty() && now - b.notice_since > 14_000_000_000 { s.notice = "" }
+}
+
+/// Writes everything down before the app closes.
+pub fn finish(mut s: State, mut b: Bench) needs { Kit, std.sys.Fs, std.sys.Clock } {
+    save_notes(mut s, b)
+    close_reader(mut s)
+    s.board = Board { list: empty_list() }
+    b.drop_work()
+    tidy(mut s, mut b)
+}
+
+// The library
+
+/// Copies files into the library and does with them what the open page is for.
+pub fn take(mut s: State, mut b: Bench, paths: Vec<str>) needs { Kit, std.sys.Fs, std.sys.Clock } {
+    let ids: Vec<str> = []
+    for path in paths {
+        let name = base_name(path)
+        let bytes = std.sys.Fs.read(path) catch { _ => { s.notice = "$name could not be read."; continue } }
+        if add_file(mut s, b, name, bytes, "original") is .Some(id) { ids.push(move id) }
+    }
+    if ids.is_empty() { return }
+    match s.route {
+        .Compress => look(mut s, mut b, ids[0])
+        .Merge | .Extract => for id in ids { add_source(mut s, b, id) }
+        _ => open_entry(mut s, b, ids[0], "")
+    }
+}
+
+/// Puts a file in the library, or finds it there. Files are known by their contents.
+pub fn add_file(mut s: State, b: Bench, name: str, bytes: Vec<u8>, kind: str) -> Option<str> needs { Kit, std.sys.Fs, std.sys.Clock } {
+    if bytes.is_empty() { s.notice = "$name is empty."; return .None }
+    if bytes.len() > 512 * 1024 * 1024 { s.notice = "$name is larger than 512 MB, which is more than Papercut can open."; return .None }
+    let head = std.num.min(bytes.len(), 1024)
+    if std.bytes.find(bytes.view_of(), 0, head, "%PDF-") >= head { s.notice = "$name is not a PDF."; return .None }
+    let id = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    let path = file_path(b.dir, id)
+    let fresh = !exists(path)
+    if fresh && !write_file(path, bytes) { s.notice = "$name could not be stored. Is the disk full?"; return .None }
+    let h = Kit.open(std.bytes.of_str(path).view_of())
+    if h == 0 {
+        if fresh { let _ = try std.sys.Fs.remove(path) }
+        s.notice = "$name is damaged and could not be opened."
+        return .None
+    }
+    let pages = Kit.page_count(h)
+    Kit.close(h)
+    let now = clock_text()
+    let known = false
+    for e in mut s.entries { if e.id == id { e.opened = now.clone(); known = true } }
+    if !known {
+        // Notes kept from an earlier time with this file count again.
+        let notes = if read_notes(b.dir, id) is .Some(f) { f.notes.len() } else { 0 }
+        s.entries.push(Entry { id: id.clone(), name: clean_name(name), kind: kind.clone(), size: bytes.len(), pages, notes, added: now.clone(), opened: move now })
+    }
+    save_library(mut s, b.dir)
+    .Some(move id)
+}
+
+/// The time in UTC with exactly three decimals, as browsers write it, so times sort as text.
+pub fn clock_text() -> str needs { std.sys.Clock } {
+    let parts = std.time.format_rfc3339(std.sys.Clock.wall()).replace("Z", "").split(".")
+    let rest = if parts.len() > 1 { "${parts[1]}000" } else { "000" }
+    "${parts[0]}.${rest[0..3]}Z"
+}
+
+priv fn remove(mut s: State, b: Bench, id: str) needs { Kit, std.sys.Fs } {
+    if s.r.id == id { close_reader(mut s) }
+    let stuck = false
+    for path in [file_path(b.dir, id), notes_path(b.dir, id), "${notes_path(b.dir, id)}.damaged"] {
+        if exists(path) { std.sys.Fs.remove(path) catch { _ => stuck = true } }
+    }
+    if stuck {
+        // It stays listed, so nothing is left behind unseen.
+        let name = if s.entry(id) is .Some(e) { e.name.clone() } else { "A document" }
+        s.notice = "$name could not be deleted. Use Settings, Show the folder in Finder, to delete it yourself."
+        return
+    }
+    s.entries.retain({ e => e.id != id })
+    s.everything.retain({ f => f.document.hash != id })
+    save_library(mut s, b.dir)
+}
+
+// Reading
+
+priv fn close_reader(mut s: State) needs { Kit } {
+    if s.r.id.is_empty() { return }
+    let page = s.r.page
+    for e in mut s.entries { if e.id == s.r.id { e.page = page } }
+    s.unsaved = true
+    s.forget_pictures(s.r.handle)
+    Kit.close(s.r.handle)
+    s.r = Reader { list: empty_list(), thumbs: empty_list(), selection: .None }
+}
+
+priv fn open_entry(mut s: State, b: Bench, id: str, note: str) needs { Kit, std.sys.Fs, std.sys.Clock } {
+    if s.r.id != id {
+        // Notes of the document being left are written before it goes.
+        if !s.r.id.is_empty() { save_notes(mut s, b) }
+        close_reader(mut s)
+        let .Some(e) = s.entry(id) else { return }
+        let h = Kit.open(std.bytes.of_str(file_path(b.dir, id)).view_of())
+        if h == 0 { s.notice = "${e.name} is missing from the library folder. Open the file again to bring it back; its notes are still here."; return }
+        s.r.id = id.clone()
+        s.r.name = e.name.clone()
+        s.r.handle = h
+        s.r.page = e.page
+        s.r.color = s.settings.highlight_color.clone()
+        s.r.panel = s.w > 1000.0
+        if read_notes(b.dir, id) is .Some(f) { s.r.notes = f.notes.clone() } else if exists(notes_path(b.dir, id)) {
+            let path = notes_path(b.dir, id)
+            std.sys.Fs.rename(path, "$path.damaged") catch { _ => s.r.notes_ok = false }
+            s.notice = "The notes for this document could not be read. They were kept as $id.json.damaged in the library's notes folder."
+        }
+        s.r.locked = Kit.locked(h) != 0
+        let now = clock_text()
+        for x in mut s.entries { if x.id == id { x.opened = now.clone() } }
+        s.unsaved = true
+        if !s.r.locked { fill_reader(mut s) }
+    }
+    s.route = .Reader
+    if !note.is_empty() && s.r.note_at(note) is .Some(i) {
+        s.r.chosen = note.clone()
+        let top = s.r.root_of(i)
+        let page = s.r.notes[top].page
+        let rect = s.r.notes[top].rect.clone()
+        s.r.show(page, rect)
+    }
+}
+
+priv fn fill_reader(mut s: State) needs { Kit } {
+    let h = s.r.handle
+    let count = Kit.page_count(h)
+    if count == 0 { s.notice = "${s.r.name} has no pages that can be shown."; return }
+    s.r.boxes = [read_box(h, i) for i in 0..count]
+    s.r.revs = Vec.filled(count, 0)
+    s.r.page = std.num.min(s.r.page, count - 1)
+    let start = s.r.page
+    s.r.outline = []
+    for line in ask({ mut out => Kit.outline(h, mut out) }).split("\n") {
+        let part = line.split("\t")
+        if part.len() < 3 { continue }
+        let page = std.num.parse_u64(part[1]) ?? count
+        s.r.outline.push(Bookmark { depth: std.num.parse_u64(part[0]) ?? 0, page: if page < count { .Some(page) } else { .None }, title: part[2].clone() })
+    }
+    for e in mut s.entries { if e.id == s.r.id { e.pages = count } }
+    s.r.arrange()
+    s.r.relayout(s.w, s.h)
+    s.r.go_to(start, 0.0)
+}
+
+pub fn note_file(s: State) -> papercut.NoteFile {
+    papercut.NoteFile {
+        format: papercut.NOTES_FORMAT, version: papercut.NOTES_VERSION, notes: s.r.notes.clone(),
+        document: papercut.NoteDocument { hash: s.r.id.clone(), name: s.r.name.clone(), pages: s.r.boxes.len() },
+    }
+}
+
+priv fn save_notes(mut s: State, b: Bench) needs { std.sys.Fs } {
+    if s.r.id.is_empty() { return }
+    // Nothing to keep and nothing kept before: leave no empty file behind.
+    if s.r.notes.is_empty() && !exists(notes_path(b.dir, s.r.id)) { return }
+    s.r.notes_ok = write_text(notes_path(b.dir, s.r.id), note_file(s).to_json())
+    if !s.r.notes_ok { s.notice = "Your notes could not be saved. Is the disk full? They are still on screen: use Export notes before you quit." }
+}
+
+priv fn import_notes(mut s: State) needs { ui.desktop.Host, std.sys.Fs } {
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Import"), allowed_extensions: ["json"] }) catch { _ => { s.notice = "The Open panel did not appear."; .None } }
+    let .Some(paths) = move picked else { return }
+    if paths.is_empty() { return }
+    let raw = std.sys.Fs.read(paths[0]) catch { _ => { s.notice = "That file could not be read."; return } }
+    join_notes(mut s, raw)
+}
+
+/// Adds notes from a file to the ones here; for a note in both, the newer version wins.
+pub fn join_notes(mut s: State, raw: Vec<u8>) {
+    let theirs = papercut.NoteFile.parse(raw.view_of()) catch { e => { s.notice = e.message.clone(); return } }
+    let before = s.r.notes.len()
+    let all = papercut.merge_notes(note_file(s), theirs)
+    let next = all.notes.clone()
+    s.replace_notes(next)
+    let added = s.r.notes.len() - std.num.min(before, s.r.notes.len())
+    let other = if theirs.document.hash == s.r.id { "" } else { " They were made on ${if theirs.document.name.is_empty() { "another document" } else { theirs.document.name.clone() }}, so they may sit in the wrong places. Undo takes them out again." }
+    s.notice = "Added $added notes.$other"
+}
+
+priv fn save_annotated_copy(mut s: State, b: Bench) needs { Kit, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
+    if s.r.notes.is_empty() { s.notice = "There are no notes to save yet."; return }
+    let bytes = std.sys.Fs.read(file_path(b.dir, s.r.id)) catch { _ => { s.notice = "The original is missing from the library folder."; return } }
+    let out = papercut.save_annotated(bytes.view_of(), s.r.notes.view_of(), s.settings.author) catch { e => { s.notice = papercut.explain(e); return } }
+    let name = "${stem_of(s.r.name)} (annotated).pdf"
+    if add_file(mut s, b, name, out, "annotated") is .Some(_) { save_as(mut s, name, "pdf", out) }
+}
+
+// Compressing
+
+priv fn Bench.drop_work(mut b: Bench) needs { Kit } {
+    b.optimizer = .None
+    Kit.close(b.before)
+    Kit.close(b.after)
+    b.before = 0
+    b.after = 0
+    b.at = 0
+    b.wrong = []
+    b.output = []
+}
+
+priv fn look(mut s: State, mut b: Bench, id: str) needs { Kit, std.sys.Fs } {
+    b.drop_work()
+    let .Some(e) = s.entry(id) else { return }
+    s.c = Compress { stage: .Reading, id: id.clone(), name: e.name.clone(), size: e.size, pages: e.pages, options: LOSSLESS, seen: .None, result: .None }
+    open_optimizer(mut s, mut b, true)
+}
+
+priv fn start(mut s: State, mut b: Bench) needs { Kit, std.sys.Fs } {
+    b.drop_work()
+    s.c.stage = .Working
+    s.c.share = 0.0
+    s.c.result = .None
+    s.c.result_id = ""
+    s.c.checks = []
+    open_optimizer(mut s, mut b, false)
+}
+
+priv fn open_optimizer(mut s: State, mut b: Bench, dry: bool) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(file_path(b.dir, s.c.id)) catch { _ => { s.c.fail_with("The file is missing from the library folder."); return } }
+    let options = if dry { MAXIMUM } else { s.c.options }
+    let o = papercut.Optimizer.open(move bytes, options, dry) catch { e => { s.c.fail_with(papercut.explain(e)); return } }
+    b.optimizer = .Some(move o)
+    b.dry = dry
+}
+
+priv fn Compress.fail_with(mut c: Compress, why: str) {
+    c.stage = .Failed
+    c.error = why.clone()
+}
+
+/// Does a little of whatever long work is going on. Returns whether there was any.
+pub fn work(mut s: State, mut b: Bench) -> bool needs { Kit, std.sys.Fs, std.sys.Clock } {
+    if b.optimizer is .Some(_) { squeeze(mut s, mut b); return true }
+    if b.after != 0 { compare_some(mut s, mut b); return true }
+    if !b.files.is_empty() { build_one(mut s, mut b); return true }
+    if s.route == .Reader && s.r.finding && !s.r.query.trim().is_empty() && s.r.searched < s.r.boxes.len() { search_some(mut s); return true }
+    false
+}
+
+priv fn squeeze(mut s: State, mut b: Bench) needs { Kit, std.sys.Fs } {
+    let .Some(o) = std.mem.replace(mut b.optimizer, .None) else { return }
+    let done = o.step(STEP) catch { e => { s.c.fail_with(papercut.explain(e)); return } }
+    s.c.share = std.num.min(o.done.to_f64() / std.num.max(s.c.size, 1).to_f64(), 1.0)
+    if !done { b.optimizer = .Some(move o); return }
+    if b.dry {
+        s.c.seen = .Some(o.report.clone())
+        s.c.stage = .Ready
+        return
+    }
+    let report = o.report.clone()
+    let out = o.take_output()
+    report.output_bytes = out.len()
+    s.c.result = .Some(move report)
+    if out.len() >= s.c.size { s.c.stage = .Finished; return }
+    let made = "${b.dir}/work/check.pdf"
+    if !write_file(made, out) { s.c.fail_with("There is no room on the disk to check the result."); return }
+    b.before = Kit.open(std.bytes.of_str(file_path(b.dir, s.c.id)).view_of())
+    b.after = Kit.open(std.bytes.of_str(made).view_of())
+    b.output = move out
+    if b.before == 0 || b.after == 0 { b.drop_work(); s.c.fail_with("The smaller file could not be opened again, so it was thrown away. Your file is unchanged."); return }
+    s.c.stage = .Checking
+    s.c.share = 0.0
+}
+
+/// Compares pages with PDFKit, a reader the engine had no part in.
+priv fn compare_some(mut s: State, mut b: Bench) needs { Kit, std.sys.Fs, std.sys.Clock } {
+    let pages = Kit.page_count(b.before)
+    let same = pages == Kit.page_count(b.after)
+    let from = std.sys.Clock.now()
+    while same && b.at < pages && std.sys.Clock.now() - from < TURN_NS {
+        b.wrong.push(Kit.compare(b.before, b.after, b.at))
+        b.at += 1
+    }
+    s.c.share = b.at.to_f64() / std.num.max(pages, 1).to_f64()
+    if same && b.at < pages { return }
+    let checks = [Check { name: "Page count", ok: same, detail: if same { "$pages" } else { "different" } }]
+    let list: Vec<Check> = []
+    for c in checks { list.push(c.clone()) }
+    for (name, bit, good) in [("Page sizes", 1u32, "the same"), ("Text", 2u32, "the same"), ("Links", 4u32, "the same"), ("Annotations", 8u32, "the same"), ("Appearance", 16u32, "every page drawn and compared")] {
+        let bad = ""
+        for i in 0..b.wrong.len() { if b.wrong[i] & bit != 0 { bad.push(if bad.is_empty() { "different on page ${i + 1}" } else { ", ${i + 1}" }) } }
+        list.push(Check { name: name.clone(), ok: bad.is_empty(), detail: if bad.is_empty() { good.clone() } else { move bad } })
+    }
+    let (x, y) = (b.before, b.after)
+    let marks = ask({ mut out => Kit.outline(x, mut out) }) == ask({ mut out => Kit.outline(y, mut out) })
+    list.push(Check { name: "Bookmarks", ok: marks, detail: if marks { "the same" } else { "different" } })
+    let fine = true
+    for c in list { if !c.ok { fine = false } }
+    s.c.checks = move list
+    let out = std.mem.replace(mut b.output, [])
+    b.drop_work()
+    let _ = try std.sys.Fs.remove("${b.dir}/work/check.pdf")
+    if !fine { s.c.fail_with("The smaller file did not match the original, so it was thrown away. Your file is unchanged."); return }
+    if add_file(mut s, b, "${stem_of(s.c.name)} (compressed).pdf", out, "processed") is .Some(id) { s.c.result_id = move id }
+    s.c.stage = .Finished
+}
+
+// Merging and extracting
+
+priv fn add_source(mut s: State, b: Bench, id: str) needs { Kit } {
+    let .Some(e) = s.entry(id) else { return }
+    let h = Kit.open(std.bytes.of_str(file_path(b.dir, id)).view_of())
+    if h == 0 { s.board.error = "${e.name} could not be opened."; return }
+    if Kit.locked(h) != 0 {
+        Kit.close(h)
+        s.board.error = "${e.name} is protected with a password, so its pages cannot be taken out."
+        return
+    }
+    let pages = Kit.page_count(h)
+    let at = s.board.sources.len()
+    s.board.sources.push(Source { id: id.clone(), name: e.name.clone(), handle: h, pages, range: if pages > 1 { "1-$pages" } else { "1" } })
+    let next = s.board.tiles.clone()
+    let fresh = s.board.make(at, [i for i in 0..pages])
+    for t in fresh { next.push(t) }
+    s.board.relayout(s.w)
+    s.board.set(move next)
+    s.board.undo = []
+}
+
+/// Writes the next file of the board and opens it again to check its pages.
+priv fn build_one(mut s: State, mut b: Bench) needs { Kit, std.sys.Fs, std.sys.Clock } {
+    let tiles = b.files.remove(0) catch { _ => return }
+    let part = s.board.built.len() + 1
+    let many = s.board.split > 0
+    let base = if s.board.sources.len() == 1 { "${stem_of(s.board.sources[0].name)} (pages)" } else { "Merged" }
+    let name = if many { "$base part $part.pdf" } else { "$base.pdf" }
+    let made = build_file(mut s, b, tiles, name)
+    if made is .Some(done) { s.board.built.push(move done) } else { b.files = [] }
+    if b.files.is_empty() { s.board.busy = false }
+}
+
+priv fn build_file(mut s: State, b: Bench, tiles: Vec<Tile>, name: str) -> Option<Built> needs { Kit, std.sys.Fs, std.sys.Clock } {
+    let used: Vec<u64> = []
+    for t in tiles { if !used.contains(t.source) { used.push(t.source) } }
+    let files: Vec<(str, Vec<u8>)> = []
+    for u in used {
+        let from = s.board.sources[u].clone()
+        let bytes = std.sys.Fs.read(file_path(b.dir, from.id)) catch { _ => { s.board.error = "${from.name} is missing from the library folder."; return .None } }
+        files.push((from.name.clone(), move bytes))
+    }
+    let picks: Vec<papercut.Pick> = []
+    for t in tiles {
+        for k in 0..used.len() { if used[k] == t.source { picks.push(papercut.Pick { source: k, page: t.page, rotate: t.turn.to_i64() }) } }
+    }
+    let out: Vec<u8> = []
+    let work_path = "${b.dir}/work/built.pdf"
+    match move (try papercut.assemble(files, picks.view_of())) {
+        .Ok(done) => {
+            let (bytes, report) = move done
+            out = move bytes
+            for n in report.notes { if !s.board.notes.contains(n) { s.board.notes.push(n.clone()) } }
+        }
+        .Err(e) => {
+            // PDFKit takes some files the engine does not. The result says so.
+            let plan = ""
+            for t in tiles { plan.push("${file_path(b.dir, s.board.sources[t.source].id)}\t${t.page}\t${t.turn}\n") }
+            if Kit.assemble(std.bytes.of_str(plan).view_of(), std.bytes.of_str(work_path).view_of()) == 0 { s.board.error = papercut.explain(e); return .None }
+            out = std.sys.Fs.read(work_path) catch { _ => { s.board.error = "The new file could not be read back."; return .None } }
+            s.board.notes.push("Papercut's engine could not take these files (${papercut.explain(e)}) macOS built this one instead, so bookmarks are not carried over.")
+        }
+    }
+    if !write_file(work_path, out) { s.board.error = "There is no room on the disk for the new file."; return .None }
+    let h = Kit.open(std.bytes.of_str(work_path).view_of())
+    let good = h != 0 && Kit.page_count(h) == tiles.len()
+    Kit.close(h)
+    let _ = try std.sys.Fs.remove(work_path)
+    if !good { s.board.error = "The new file did not open correctly, so it was thrown away. Your files are unchanged."; return .None }
+    let size = out.len()
+    let kind = if s.board.sources.len() == 1 { "extracted" } else { "processed" }
+    let id = add_file(mut s, b, name, out, kind)?
+    .Some(Built { id: move id, name: name.clone(), pages: tiles.len(), size })
+}
+
+// Searching
+
+priv fn search_some(mut s: State) needs { Kit, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let h = s.r.handle
+    let what = std.bytes.of_str(s.r.query.trim())
+    let none = s.r.hits.is_empty()
+    while s.r.searched < s.r.boxes.len() && std.sys.Clock.now() - from < TURN_NS {
+        let page = s.r.searched
+        let (rows, _) = parse_boxes(ask({ mut out => Kit.find(h, page, what.view_of(), mut out) }))
+        for (mark, line) in rows {
+            if mark == 'm' || s.r.hits.is_empty() { s.r.hits.push(Hit { page, lines: [line.clone()] }) } else { let last = s.r.hits.len() - 1; s.r.hits[last].lines.push(line.clone()) }
+        }
+        s.r.searched += 1
+    }
+    if none && !s.r.hits.is_empty() { s.r.hit = 0; s.r.show_hit() }
+}

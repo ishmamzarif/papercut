@@ -1,0 +1,40 @@
+namespace papercut.ranges
+
+priv fn refusal(spec: str, total: u64) -> Option<Error> {
+    match (try parse(spec, total, false)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "ranges keep the order written" {
+    assert parse("1-3", 10, false)? == [0, 1, 2]
+    assert parse("8-9, 2, 4-5", 10, false)? == [7, 8, 1, 3, 4]
+    assert parse(" 1 , 5,10 ", 10, false)? == [0, 4, 9]
+    assert parse("100-200", 500, false)?.len() == 101
+}
+
+test "repeated pages are dropped or kept on request" {
+    assert parse("1-3, 2, 3", 5, false)? == [0, 1, 2]
+    assert parse("1-3, 2, 3", 5, true)? == [0, 1, 2, 1, 2]
+}
+
+test "typographic dashes and stray commas are accepted" {
+    assert parse("1–3,, 5—6,", 9, false)? == [0, 1, 2, 4, 5]
+}
+
+test "bad selections say what is wrong" {
+    assert refusal("", 5) == .Some(.Empty)
+    assert refusal(" , ,", 5) == .Some(.Empty)
+    assert refusal("1;2", 5) == .Some(.BadCharacter { at: 1 })
+    assert refusal("5-2", 5) == .Some(.Reversed { from: 5, to: 2 })
+    assert refusal("3-9", 5) == .Some(.PastEnd { page: 9, total: 5 })
+    assert refusal("0-2", 5) == .Some(.PageZero { part: "0-2" })
+    assert refusal("1-2-3", 5) == .Some(.Malformed { part: "1-2-3" })
+    assert refusal("-4", 5) == .Some(.Malformed { part: "-4" })
+    assert refusal("99999999999999999999999", 5) == .Some(.Malformed { part: "99999999999999999999999" })
+}
+
+test "format reads back as the same pages" {
+    let pages: Vec<u64> = [0, 1, 2, 7, 4, 5]
+    let text = format(pages)
+    assert text == "1-3, 8, 5-6"
+    assert parse(text, 10, true)? == pages
+}

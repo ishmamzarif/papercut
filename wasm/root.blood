@@ -1,0 +1,54 @@
+/// JavaScript starts a job, steps it, reads the result and frees it. Handles are opaque numbers.
+namespace papercut_wasm
+
+@export("pc_start") pub fn pc_start(op: [u8], blob: [u8]) -> u64 {
+    std.hot.box_new(papercut.Job.start(op, blob))
+}
+
+/// 0 while running, 1 when done, 2 when it failed.
+@export("pc_step") pub fn pc_step(handle: u64, budget: u64) -> u32 {
+    std.hot.try_with_box_mut(handle) { mut j: papercut.Job => code(j.step(budget)) } ?? 2
+}
+
+priv fn code(s: papercut.JobState) -> u32 {
+    match s {
+        .Running => 0,
+        .Done => 1,
+        .Failed => 2,
+    }
+}
+
+@export("pc_done") pub fn pc_done(handle: u64) -> u64 {
+    std.hot.try_with_box(handle) { j: papercut.Job => j.done } ?? 0
+}
+
+@export("pc_meta_len") pub fn pc_meta_len(handle: u64) -> u64 {
+    std.hot.try_with_box(handle) { j: papercut.Job => j.meta.len() } ?? 0
+}
+
+@export("pc_meta_read") pub fn pc_meta_read(handle: u64, mut out: [u8]) {
+    let .Some(j) = std.hot.try_box_take<papercut.Job>(handle) else { return }
+    copy(std.bytes.of_str(j.meta).view_of(), mut out)
+    std.hot.box_put(handle, move j)
+}
+
+@export("pc_out_len") pub fn pc_out_len(handle: u64) -> u64 {
+    std.hot.try_with_box(handle) { j: papercut.Job => j.output.len() } ?? 0
+}
+
+@export("pc_out_read") pub fn pc_out_read(handle: u64, mut out: [u8]) {
+    let .Some(j) = std.hot.try_box_take<papercut.Job>(handle) else { return }
+    copy(j.output.view_of(), mut out)
+    std.hot.box_put(handle, move j)
+}
+
+@export("pc_free") pub fn pc_free(handle: u64) {
+    let _ = std.hot.try_box_drop<papercut.Job>(handle)
+}
+
+priv fn copy(from: [u8], mut to: [u8]) {
+    let n = std.num.min<u64>(from.len(), to.len())
+    for i in 0..n { to[i] = from[i] }
+}
+
+pub fn root() -> u64 { 1 }

@@ -1,0 +1,40 @@
+namespace papercut
+
+priv fn note(id: str, parent: str, at: str) -> Note {
+    Note { id: id.clone(), parent_id: parent.clone(), kind: if parent.is_empty() { "highlight" } else { "reply" }, content: "$id at $at", rect: if parent.is_empty() { [10.0, 10.0, 90.0, 20.0] } else { [] }, created_at: at.clone(), updated_at: at.clone() }
+}
+
+priv fn file(notes: Vec<Note>) -> NoteFile { NoteFile { format: NOTES_FORMAT, version: NOTES_VERSION, document: NoteDocument { name: "a.pdf" }, notes: notes.clone() } }
+
+test "a notes file reads back as it was written" {
+    let f = file([note("a", "", "1"), note("b", "a", "2")])
+    let back = NoteFile.parse(std.bytes.of_str(f.to_json()).view_of())?
+    assert back.to_json() == f.to_json()
+}
+
+test "a reply whose parent is gone, or that answers itself, still shows" {
+    for parent in ["missing", "b"] {
+        let back = NoteFile.parse(std.bytes.of_str(file([note("a", "", "1"), note("b", parent, "2")]).to_json()).view_of())?
+        assert back.notes.len() == 2
+        let shown = back.to_markdown()
+        assert shown.contains("b at 2")
+    }
+}
+
+test "files that are not notes, or are broken, are refused" {
+    for bad in ["", "[]", "{\"format\":\"x\",\"version\":1,\"document\":{},\"notes\":[]}", "{\"format\":\"papercut-notes\",\"version\":99,\"document\":{},\"notes\":[]}"] {
+        assert (try NoteFile.parse(std.bytes.of_str(bad).view_of())) is .Err(_)
+    }
+    let lost = note("a", "", "1")
+    lost.rect = [1.0]
+    assert (try NoteFile.parse(std.bytes.of_str(file([lost]).to_json()).view_of())) is .Err(_)
+}
+
+test "joining notes keeps both sides and the newer edit" {
+    let mine = file([note("a", "", "2026-01-01T00:00:00.000Z"), note("m", "", "1")])
+    let theirs = file([note("a", "", "2026-01-02T00:00:00.000Z"), note("t", "", "1")])
+    let all = merge_notes(mine, theirs)
+    assert all.notes.len() == 3
+    assert all.notes[0].content.contains("2026-01-02")
+    assert merge_notes(theirs, mine).notes[0].content.contains("2026-01-02")
+}

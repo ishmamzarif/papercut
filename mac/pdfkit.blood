@@ -1,0 +1,124 @@
+/// What the app asks of macOS through `shim/papercut_mac.m`. A document is a handle; 0 is none.
+namespace papercut_mac
+
+extern service Kit {
+    fn open(path: [u8]) -> u64 = "pm_open"
+    fn close(h: u64) = "pm_close"
+    fn locked(h: u64) -> u32 = "pm_locked"
+    fn unlock(h: u64, password: [u8]) -> u32 = "pm_unlock"
+    fn page_count(h: u64) -> u64 = "pm_page_count"
+    fn page_box(h: u64, page: u64, mut out: [f64]) -> u32 = "pm_page_box"
+    fn render(h: u64, page: u64, turn: u32, scale: f64, x: f64, w: u64, t: u64, dim: u32, notes: [u8], mut out: [u8]) -> u32 = "pm_render"
+    fn select(h: u64, page: u64, x0: f64, y0: f64, x1: f64, y1: f64, mode: u32, mut out: [u8]) -> u64 = "pm_select"
+    fn find(h: u64, page: u64, what: [u8], mut out: [u8]) -> u64 = "pm_find"
+    fn outline(h: u64, mut out: [u8]) -> u64 = "pm_outline"
+    fn link(h: u64, page: u64, x: f64, y: f64, mut out: [u8]) -> u64 = "pm_link"
+    fn compare(a: u64, b: u64, page: u64) -> u32 = "pm_compare"
+    fn assemble(plan: [u8], to: [u8]) -> u32 = "pm_assemble"
+    fn font(path: [u8]) -> u32 = "pm_font"
+    fn resources(mut out: [u8]) -> u64 = "pm_resources"
+    fn copy(text: [u8]) -> u32 = "pm_copy"
+    fn dark() -> u32 = "pm_dark"
+    fn inbox_open() -> i32 = "pm_inbox_open"
+    fn inbox(mut out: [u8]) -> u64 = "pm_inbox"
+    fn accept_drops() = "pm_accept_drops"
+    fn pretend_drop(path: [u8]) = "pm_pretend_drop"
+    fn save_png(path: [u8], px: [u8], w: u64, h: u64) -> u32 = "pm_save_png"
+}
+
+/// Asks for text of unknown length: once to learn it, again if it did not fit.
+pub fn ask(call: (mut [u8]) -> u64) -> str {
+    let room: Vec<u8> = Vec.filled(65_536, 0)
+    let need = call(mut room)
+    if need > room.len() {
+        room = Vec.filled(need, 0)
+        let _ = call(mut room)
+    }
+    room.truncate(need)
+    std.text.from_utf8_lossy(room.view_of())
+}
+
+/// A page's crop box in PDF units and its rotation.
+@derive(Copy)
+pub struct PageBox {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub turn: u64
+}
+
+/// Width and height as shown, after rotation, in points.
+pub fn PageBox.shown(b: PageBox) -> (f64, f64) { if b.turn % 180 == 0 { (b.w, b.h) } else { (b.h, b.w) } }
+
+/// A point measured from the top left of the shown page, in PDF space.
+pub fn PageBox.to_pdf(b: PageBox, vx: f64, vy: f64) -> (f64, f64) {
+    match b.turn {
+        90 => (b.x + vy, b.y + vx),
+        180 => (b.x + b.w - vx, b.y + vy),
+        270 => (b.x + b.w - vy, b.y + b.h - vx),
+        _ => (b.x + vx, b.y + b.h - vy),
+    }
+}
+
+pub fn PageBox.to_view(b: PageBox, x: f64, y: f64) -> (f64, f64) {
+    match b.turn {
+        90 => (y - b.y, x - b.x),
+        180 => (b.x + b.w - x, y - b.y),
+        270 => (b.y + b.h - y, b.x + b.w - x),
+        _ => (x - b.x, b.y + b.h - y),
+    }
+}
+
+/// A PDF rectangle (left, bottom, right, top) as shown: left, top, right, bottom.
+pub fn PageBox.rect_to_view(b: PageBox, r: [f64]) -> [f64; 4] {
+    let (x0, y0) = b.to_view(r[0], r[1])
+    let (x1, y1) = b.to_view(r[2], r[3])
+    [std.num.min(x0, x1), std.num.min(y0, y1), std.num.max(x0, x1), std.num.max(y0, y1)]
+}
+
+pub fn PageBox.rect_to_pdf(b: PageBox, r: [f64]) -> Vec<f64> {
+    let (x0, y0) = b.to_pdf(r[0], r[1])
+    let (x1, y1) = b.to_pdf(r[2], r[3])
+    [std.num.min(x0, x1), std.num.min(y0, y1), std.num.max(x0, x1), std.num.max(y0, y1)]
+}
+
+/// The corners of a marked line, in reading order as shown: top left, top right, bottom left, bottom right.
+pub fn PageBox.quad(b: PageBox, r: [f64]) -> Vec<f64> {
+    let v = b.rect_to_view(r)
+    let out: Vec<f64> = []
+    for (x, y) in [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])] {
+        let (px, py) = b.to_pdf(x, y)
+        out.push(px)
+        out.push(py)
+    }
+    out
+}
+
+pub fn read_box(h: u64, page: u64) -> PageBox needs { Kit } {
+    let n: Vec<f64> = Vec.filled(5, 0.0)
+    if Kit.page_box(h, page, mut n) == 0 || n[2] < 1.0 || n[3] < 1.0 { return PageBox { x: 0.0, y: 0.0, w: 612.0, h: 792.0, turn: 0 } }
+    PageBox { x: n[0], y: n[1], w: n[2], h: n[3], turn: n[4].to_u64() }
+}
+
+/// Rows of `mark left bottom right top`, up to a row that is only `t`, and the text after it.
+pub fn parse_boxes(raw: str) -> (Vec<(u8, Vec<f64>)>, str) {
+    let out: Vec<(u8, Vec<f64>)> = []
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(raw)
+    let view = bytes.view_of()
+    while at < view.len() {
+        let end = std.bytes.find(view, at, view.len(), "\n")
+        let line = view[at..end]
+        at = end + 1
+        if line.len() == 1 && line[0] == 't' {
+            if at >= view.len() { return (out, "") }
+            return (out, std.text.from_utf8_lossy(view[at..view.len()]))
+        }
+        if line.len() < 2 { continue }
+        let nums: Vec<f64> = []
+        for part in std.text.from_utf8_lossy(line[2..line.len()]).split(" ") { nums.push(std.num.parse_f64(part) ?? 0.0) }
+        if nums.len() == 4 { out.push((line[0], nums)) }
+    }
+    (out, "")
+}

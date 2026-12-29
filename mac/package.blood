@@ -1,0 +1,23 @@
+/// Papercut for macOS: the interface in Blood's `ui`, pages drawn by PDFKit through `shim/`.
+Package {
+    name: "papercut_mac"
+    src: "."
+    entry: "papercut_mac.main"
+    deps: [
+        Dep { name: "papercut", caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        
+    ]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    ffi: Ffi {
+        symbols: ["pm_*"]
+        macos: Link {
+            c_sources: ["shim/papercut_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "PDFKit", "CoreGraphics", "Foundation", "CoreText"]
+        }
+    }
+}
