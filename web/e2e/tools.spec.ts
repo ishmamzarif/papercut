@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs'
-import { expect, fixture, saved, test } from './helpers'
+import { expect, fileName, fixture, saved, test } from './helpers'
 import { pageTexts, qpdfProblems } from '../tests/helpers'
 
 test('compresses, lists what goes, checks the result and reports it', async ({ page }) => {
@@ -15,7 +15,7 @@ test('compresses, lists what goes, checks the result and reports it', async ({ p
   await expect(page.locator('.report')).toContainText('Author: A. Student')
   await expect(page.locator('.report')).not.toContainText('XMP metadata')
   const out = await saved(page, () => page.getByRole('button', { name: 'Save the smaller PDF' }).click())
-  expect(out.name).toBe('wasteful (compressed).pdf')
+  expect(out.name).toBe(fileName('wasteful (compressed).pdf'))
   expect(qpdfProblems(out.bytes)).toBe('')
   expect(Buffer.from(out.bytes).toString('latin1')).toContain('x:xmpmeta')
   const report = await saved(page, () => page.getByRole('button', { name: 'Save the report' }).click())
@@ -65,7 +65,7 @@ test('merges files in the order shown', async ({ page }) => {
   await expect(page.getByRole('listbox').getByRole('option').first()).toHaveAccessibleName(/page 1 of linked\.pdf/)
   await page.getByRole('button', { name: 'Merge 9 pages' }).click()
   const out = await saved(page, () => page.locator('.link-result').getByRole('button', { name: 'Save' }).click())
-  expect(out.name).toBe('Merged.pdf')
+  expect(out.name).toBe(fileName('Merged.pdf'))
   expect(qpdfProblems(out.bytes)).toBe('')
   const texts = pageTexts(out.bytes)
   expect(texts.length).toBe(9)
@@ -102,7 +102,7 @@ test('extracts, reorders, repeats and splits', async ({ page }) => {
   await page.getByLabel('Pages in each file').fill('2')
   await page.getByRole('button', { name: 'Create 5 pages as 3 files' }).click()
   const all = await saved(page, () => page.getByRole('button', { name: 'Save all as a ZIP' }).click())
-  expect(all.name).toBe('big (pages).zip')
+  expect(all.name).toBe(fileName('big (pages).zip'))
   expect(Buffer.from(all.bytes.subarray(0, 4)).toString('latin1')).toBe('PK\x03\x04')
 })
 

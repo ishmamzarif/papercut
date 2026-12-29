@@ -1,5 +1,5 @@
 import type { NoteFile } from '../src/engine/types'
-import { expect, openPdf, saved, selectText, test } from './helpers'
+import { expect, fileName, openPdf, saved, selectText, test } from './helpers'
 
 test('threads: comment, reply, reply to the reply, close, delete, undo', async ({ page }) => {
   await openPdf(page, 'text.pdf')
@@ -109,13 +109,13 @@ test('exports notes, imports them again, and saves an annotated copy', async ({ 
 
   const file = await saved(page, () => more('Export notes file'))
   const json = JSON.parse(new TextDecoder().decode(file.bytes)) as NoteFile
-  expect(file.name).toBe('text.notes.json')
+  expect(file.name).toBe(fileName('text.notes.json'))
   expect(json.notes.map((n) => n.content).sort()).toEqual(['Agreed', 'Key idea'])
   const text = await saved(page, () => more('Export notes as text'))
   expect(new TextDecoder().decode(text.bytes)).toContain('Key idea\n  - Agreed')
 
   const copy = await saved(page, () => more('Save an annotated PDF'))
-  expect(copy.name).toBe('text (annotated).pdf')
+  expect(copy.name).toBe(fileName('text (annotated).pdf'))
   const raw = Buffer.from(copy.bytes).toString('latin1')
   expect(raw).toContain('/Subtype/Highlight'); expect(raw).toContain('/IRT')
 
@@ -137,4 +137,34 @@ test('a broken notes file is refused and changes nothing', async ({ page }) => {
   await page.locator('.reader input[type=file]').setInputFiles({ name: 'n.json', mimeType: 'application/json', buffer: Buffer.from('{"notes":1}') })
   await expect(page.getByText(/not a Papercut notes file/)).toBeVisible()
   await expect(page.locator('.note')).toHaveCount(0)
+})
+
+test('a drag that outruns the screen keeps every point', async ({ page }) => {
+  await openPdf(page, 'text.pdf')
+  await page.evaluate(() => { Element.prototype.setPointerCapture = () => {} })
+  const tools = page.getByRole('toolbar', { name: 'Annotation tools' })
+  // All events in one go, so nothing is painted in between, as on a busy computer.
+  const drag = (on: string, by: [number, number][]) => page.locator(on).first().evaluate((el, by) => {
+    const box = el.getBoundingClientRect(), x = box.x + box.width / 2, y = box.y + box.height / 2
+    const send = (type: string, dx: number, dy: number) => el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, button: 0, clientX: x + dx, clientY: y + dy }))
+    send('pointerdown', 0, 0)
+    for (const [dx, dy] of by) send('pointermove', dx, dy)
+    send('pointerup', ...by.at(-1)!)
+  }, by)
+  await tools.getByRole('button', { name: 'Draw', exact: true }).click()
+  await drag('.inks.active', [[30, 0], [30, 40], [0, 40], [0, 80]])
+  await expect(page.locator('.inks path')).toHaveAttribute('d', /^M[^Q]*(Q[^QL]*){4}L/)
+  await tools.getByRole('button', { name: 'Rectangle', exact: true }).click()
+  await drag('.inks.active', [[40, 20], [80, 60]])
+  const shape = page.locator('.inks rect[stroke-linejoin=miter]')
+  await expect(shape).toHaveCount(1)
+  await tools.getByRole('button', { name: 'Select', exact: true }).click()
+  await page.locator('.note', { hasText: 'Rectangle' }).getByRole('button', { name: /^Rectangle/ }).click()
+  await expect(page.locator('.inks .grab')).toBeVisible()
+  await page.waitForTimeout(300)
+  const before = (await shape.boundingBox())!
+  await drag('.inks .grab', [[20, 0], [60, 0]])
+  await expect.poll(async () => Math.round((await shape.boundingBox())!.x - before.x)).toBe(60)
+  await drag('.inks .corner', [[10, 0], [50, 0]])
+  await expect.poll(async () => Math.round((await shape.boundingBox())!.width - before.width)).toBe(50)
 })

@@ -66,6 +66,14 @@ function arrow([x1, y1, x2, y2]: number[], width: number): string {
   return `M${x1} ${y1}L${x2} ${y2}M${x2 - ux * 0.866 + uy * 0.5} ${y2 - uy * 0.866 - ux * 0.5}L${x2} ${y2}L${x2 - ux * 0.866 - uy * 0.5} ${y2 - uy * 0.866 + ux * 0.5}`
 }
 
+/** State whose newest value can be read at once: while the page is busy, several pointer events arrive between two paints. */
+function useLatest<T>(initial: T) {
+  const [value, show] = useState(initial)
+  const latest = useRef(initial)
+  const set = (next: T) => { latest.current = next; show(next) }
+  return [value, set, latest] as const
+}
+
 interface Props {
   layer: Layer
   book: Notebook
@@ -76,8 +84,8 @@ interface Props {
 
 export function NoteLayer({ layer, book, notes, pen, onDone }: Props) {
   const selected = useStore(book.selected)
-  const [draft, setDraft] = useState<Note | null>(null)
-  const [shift, setShift] = useState<[number, number] | null>(null)
+  const [draft, setDraft, draftNow] = useLatest<Note | null>(null)
+  const [shift, setShift, shiftNow] = useLatest<[number, number] | null>(null)
   const from = useRef<[number, number] | null>(null)
   const drawing = DRAWN.includes(pen.tool)
   const { viewport: v } = layer
@@ -104,6 +112,7 @@ export function NoteLayer({ layer, book, notes, pen, onDone }: Props) {
     setDraft(pen.tool === 'ink' ? { ...base, strokes: [p], rect: boundsOf([p], pen.width) } : shapeFrom(p, p, base))
   }
   const move = (e: React.PointerEvent) => {
+    const draft = draftNow.current
     if (!draft || !from.current) return
     if (draft.kind !== 'ink') return setDraft(shapeFrom(from.current, at(e), draft))
     const events = e.nativeEvent.getCoalescedEvents?.() ?? []
@@ -116,6 +125,7 @@ export function NoteLayer({ layer, book, notes, pen, onDone }: Props) {
   }
   const up = () => {
     from.current = null
+    const draft = draftNow.current
     if (!draft) return
     setDraft(null)
     const round = (xs: number[]) => xs.map((x) => Math.round(x * 100) / 100)
@@ -128,7 +138,7 @@ export function NoteLayer({ layer, book, notes, pen, onDone }: Props) {
   }
 
   // Dragging the chosen note, by its middle to move it or by its corner to size it.
-  const [size, setSize] = useState<number[] | null>(null)
+  const [size, setSize, sizeNow] = useLatest<number[] | null>(null)
   const grab = (e: React.PointerEvent, corner: boolean) => {
     if (e.button !== 0 || !chosen) return
     e.preventDefault(); e.stopPropagation()
@@ -140,11 +150,12 @@ export function NoteLayer({ layer, book, notes, pen, onDone }: Props) {
   const drag = (e: React.PointerEvent) => {
     if (!from.current || !chosen) return
     const [x, y] = at(e)
-    if (size) setSize([chosen.rect[0], Math.min(chosen.rect[3] - 10, chosen.rect[1] + y - from.current[1]), Math.max(chosen.rect[0] + 10, chosen.rect[2] + x - from.current[0]), chosen.rect[3]])
-    else if (shift) setShift([x - from.current[0], y - from.current[1]])
+    if (sizeNow.current) setSize([chosen.rect[0], Math.min(chosen.rect[3] - 10, chosen.rect[1] + y - from.current[1]), Math.max(chosen.rect[0] + 10, chosen.rect[2] + x - from.current[0]), chosen.rect[3]])
+    else if (shiftNow.current) setShift([x - from.current[0], y - from.current[1]])
   }
   const release = () => {
     from.current = null
+    const size = sizeNow.current, shift = shiftNow.current
     if (chosen && size) book.update(chosen.id, { rect: size })
     if (chosen && shift && Math.hypot(...shift) > 1) book.update(chosen.id, moveBy(chosen, ...shift))
     setSize(null); setShift(null)

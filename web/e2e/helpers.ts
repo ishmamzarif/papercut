@@ -44,3 +44,6 @@ export async function saved(page: Page, click: () => Promise<unknown>) {
   const [download] = await Promise.all([page.waitForEvent('download'), click()])
   return { name: download.suggestedFilename(), bytes: await bytesOf(download) }
 }
+
+/** The name a saved file should have. Playwright's WebKit on Linux reports spaces as underscores; the app asks for spaces everywhere. */
+export const fileName = (name: string) => (process.platform === 'linux' && test.info().project.name === 'webkit' ? name.replaceAll(' ', '_') : name)
